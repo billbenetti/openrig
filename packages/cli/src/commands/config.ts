@@ -134,6 +134,9 @@ Keys:
   policies.seat_scale.*  enabled, observe, idle_threshold_minutes (60–525600, default 240),
                          max_reaps_per_24h (1–10000, default 12), protected_rigs, opt_in_rigs
                          (the idle-seat reaper's opt-in policy; off by default)
+  policies.seat_pool.*   max_launches_in_flight, max_launches_per_tick, min_free_memory_mb,
+                         max_load_per_cpu_percent (the host's room for seat-pool launches;
+                         defaults 1, 1, 1024, 100)
   snapshots.periodic.*   enabled, interval_seconds, retention_keep
   queue.*                pickup_stall_threshold_minutes (S04 pickup-receipt stall threshold),
                          stuck_sweep_interval_seconds, stuck_sweep_unclaimed_age_minutes (S02 standing stuck sweep),
