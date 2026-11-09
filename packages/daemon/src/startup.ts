@@ -198,7 +198,9 @@ import { escalateUnclaimedReminder } from "./domain/parked-owner-escalation.js";
 import { makeSeatPoolExecutor, readSeatPoolHold, seatPoolQueueEffects } from "./domain/seat-pool-executor.js";
 import { armSeatPoolOnLaunch, reconcileSeatPoolsAtStartup, seatPoolArming, seatPoolNotArmedText } from "./domain/seat-pool-registration.js";
 import { runSeatPoolDispatchGuard } from "./domain/seat-pool-dispatch-guard.js";
-import { readForkSeatPoolState, runForkSeatPoolCommand, ForkSeatPoolExecutor, ForkSeatPoolSlots, forkSeatPoolQueueEffects, forkSlotMemberFragment } from "./domain/fork-seat-pool-executor.js";
+import {
+  readForkSeatPoolState, runForkSeatPoolCommand, SEAT_POOL_QUARANTINE_TAG, ForkSeatPoolExecutor, ForkSeatPoolSlots, forkSeatPoolQueueEffects, forkSlotMemberFragment,
+} from "./domain/fork-seat-pool-executor.js";
 import { launchStatusIsRunning } from "./domain/restore-orchestrator.js";
 import { resolveEscalationOwner } from "./domain/escalation-owner.js";
 import { deriveUsageLimitPools } from "./domain/provider/provider-signals.js";
@@ -2895,9 +2897,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     const seatPoolRegistration = { db, rigRepo, jobsRepo: watchdogJobsRepoInstance, warn: (message: string) => console.warn(message) };
     lateSeatPoolArm.fn = (nodeId) => armSeatPoolOnLaunch(seatPoolRegistration, nodeId, seatPoolArmed);
     // Fork seat pools (fork-seat-pool.ts, fork-seat-pool-executor.ts), beside the upstream pool above: the fork's
-    // seat-pool policy plans, and this executor adds, launches, drains and removes the seats, moves waiting rows and
-    // wakes the seats holding them outside the scheduler tick, through the same services the member, launch, stop,
-    // node and queue routes use.
+    // seat-pool policy plans, and this executor adds, launches, drains, reaps and removes the seats, moves waiting rows
+    // and wakes the seats holding them outside the scheduler tick, through the same services the member, launch, stop,
+    // clean, node and queue routes use.
     const forkSeatPoolSlots = new ForkSeatPoolSlots(db);
     const forkSeatPoolStops = new SeatLifecycleService({ db, rigRepo, sessionRegistry, eventBus, tmuxAdapter, nodeLauncher });
     const latestSession = (nodeId: string) =>
@@ -2912,6 +2914,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       seatStopped: (nodeId) => !["running", "idle", "unknown"].includes(latestSession(nodeId)?.status ?? "") || nodeExecutorConfirmedStopped(db, nodeId),
       seatState: (nodeId) => nodeExecutorConfirmedStopped(db, nodeId) ? null : seatActivityService.getSeatState(nodeId),
       usageLimited: usageLimited ? (sessionName) => usageLimited.has(sessionName) : undefined,
+      quarantined: (sessionName) => queueRepoInstance.list({ tag: `${SEAT_POOL_QUARANTINE_TAG}:${sessionName}`, activeOnly: true, limit: 1 }).length > 0,
       restoring: (rigId) => restoreOrchestrator.restoreInProgress(rigId),
       demand: (jobId) => forkSeatPoolExecutor.demandSample(jobId),
     }, job);
@@ -2997,6 +3000,10 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
           return removed.ok ? { ok: true } : { ok: false, code: removed.code, error: removed.error };
         },
         runCommand: runForkSeatPoolCommand,
+        cleanSlot: async ({ sessionName }) => {
+          const cleaned = await forkSeatPoolStops.cleanSeat({ seatRef: sessionName, reason: "seat-pool reap", operator: null });
+          return cleaned.ok ? { ok: true } : { ok: false, code: cleaned.code, error: cleaned.message };
+        },
         relaunchSeat: async ({ rigId, logicalId }) => {
           // As the node launch route does for a seat that already had a session.
           const result = await restoreOrchestrator.launchSingleNode(rigId, logicalId, { adapters: runtimeAdaptersMap, fsOps: { exists: (p) => fs.existsSync(p) } });
