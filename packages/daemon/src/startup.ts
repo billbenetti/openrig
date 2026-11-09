@@ -199,7 +199,7 @@ import { makeSeatPoolExecutor, readSeatPoolHold, seatPoolQueueEffects } from "./
 import { armSeatPoolOnLaunch, reconcileSeatPoolsAtStartup, seatPoolArming, seatPoolNotArmedText } from "./domain/seat-pool-registration.js";
 import { runSeatPoolDispatchGuard } from "./domain/seat-pool-dispatch-guard.js";
 import {
-  readForkSeatPoolState, runForkSeatPoolCommand, SEAT_POOL_QUARANTINE_TAG, ForkSeatPoolExecutor, ForkSeatPoolSlots, forkSeatPoolQueueEffects, forkSlotMemberFragment,
+  readForkSeatPoolState, runForkSeatPoolCommand, ForkSeatPoolExecutor, ForkSeatPoolSlots, forkSeatPoolQueueEffects, forkSlotMemberFragment,
 } from "./domain/fork-seat-pool-executor.js";
 import { LaunchBudget, launchBudgetLimits } from "./domain/launch-budget.js";
 import { launchStatusIsRunning } from "./domain/restore-orchestrator.js";
@@ -2915,7 +2915,6 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       seatStopped: (nodeId) => !["running", "idle", "unknown"].includes(latestSession(nodeId)?.status ?? "") || nodeExecutorConfirmedStopped(db, nodeId),
       seatState: (nodeId) => nodeExecutorConfirmedStopped(db, nodeId) ? null : seatActivityService.getSeatState(nodeId),
       usageLimited: usageLimited ? (sessionName) => usageLimited.has(sessionName) : undefined,
-      quarantined: (sessionName) => queueRepoInstance.list({ tag: `${SEAT_POOL_QUARANTINE_TAG}:${sessionName}`, activeOnly: true, limit: 1 }).length > 0,
       restoring: (rigId) => restoreOrchestrator.restoreInProgress(rigId),
       demand: (jobId) => forkSeatPoolExecutor.demandSample(jobId),
     }, job);
