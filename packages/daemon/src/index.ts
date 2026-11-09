@@ -582,7 +582,10 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["runtime-probes", () => stopRuntimeProbes()],
       ["proof-source-watch", () => deps.proofSourceWatch?.close()],
       ["health-diagnosis", () => deps.healthDiagnosis?.stop()],
-      ["watchdog", () => deps.watchdogScheduler?.stop()],
+      ["watchdog", async () => {
+        await deps.watchdogScheduler?.stop();
+        await deps.seatPoolExecutor?.stop();
+      }],
       ["seat-reaper", async () => { deps.seatReaper?.stop(); await deps.seatReaper?.drain(); }],
       ["terminal-reachability", () => deps.terminalReachability?.stop()],
       ["network-connector", () => deps.networkConnector?.stop()],
