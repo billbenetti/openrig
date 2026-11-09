@@ -1191,6 +1191,9 @@ export interface NodeInventoryEntry {
   /** What the seat's input holds while OpenRig's own paste there stands unsubmitted with its Enter withheld
    *  ("input holds OpenRig's unsubmitted message <id> since <T>"), from its delivery's receipt. Display only. */
   inputHolds?: string;
+  /** The logical id of the model seat whose seat pool holds this seat (seat-pools.md), from the pool's `seat_pool_slots`
+   *  row, never from the seat's name. Absent for a seat no pool holds. */
+  seatPoolModel?: string;
   /** PL-007: per-node workspace block when the rig declares a workspace.
    *  workspaceRoot mirrors RigSpec.workspace.workspaceRoot. activeRepo is
    *  the repo whose path contains the node's cwd, or RigSpec.workspace.

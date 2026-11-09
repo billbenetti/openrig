@@ -976,6 +976,7 @@ function projectRigInventoryItems(db: Database.Database, rigId: string, nodeId?:
   const customPolicyCache = new Map<string, string | null>();
   const launchSnapshotByRig = new Map<string, Snapshot | null>();
   const freshOccupantRelationsByRig = new Map<string, Record<string, string | null>>();
+  const seatPoolModels = readSeatPoolModels(db);
 
   const rows = nodeId === undefined
     ? queryInventoryRows(db, rigId)
@@ -993,6 +994,7 @@ function projectRigInventoryItems(db: Database.Database, rigId: string, nodeId?:
       customPolicyCache,
       launchSnapshotByRig,
       freshOccupantRelationsByRig,
+      seatPoolModels,
     }),
   );
 }
@@ -1189,6 +1191,8 @@ interface InventoryBuildContext {
   /** Per-inventory-build cache of each rig's fresh-occupant relation (`readFreshOccupantRelations`), so a rig's stopped
    *  seats share one read per build instead of each reading and parsing the rig's whole fresh-launch history. */
   freshOccupantRelationsByRig: Map<string, Record<string, string | null>>;
+  /** The model seat of each node a seat pool holds (one read per projection). */
+  seatPoolModels: Map<string, string>;
 }
 
 interface ProjectedNodeInventoryItem {
@@ -1218,6 +1222,7 @@ function buildInventoryItem(
     customPolicyCache,
     launchSnapshotByRig,
     freshOccupantRelationsByRig,
+    seatPoolModels,
   } = ctx;
   const launchWrapper = parseStoredLaunchWrapper(row.launch_wrapper, `Seat ${row.node_id} launch_wrapper`);
   if (launchWrapper && !isLaunchWrapperRuntime(row.runtime)) {
@@ -1406,6 +1411,7 @@ function buildInventoryItem(
     heldReason: deriveHeldReason(db, row.rig_id, row.node_id, sessionStatus),
     ...inputHolds(db, row.node_id, row.session_name),
     ...(row.handover_at ? startedWithoutRequired(db, row.node_id, row.session_id) : {}),
+    ...(seatPoolModels.has(row.node_id) ? { seatPoolModel: seatPoolModels.get(row.node_id)! } : {}),
   };
   return {
     entry,
@@ -1468,6 +1474,36 @@ function buildInventoryEntry(
   ctx: InventoryBuildContext,
 ): NodeInventoryEntry {
   return buildInventoryItem(db, row, ctx).entry;
+}
+
+/**
+ * The model seat's logical id for each node a seat pool holds, keyed by node id. The pool's `seat_pool_slots` row is
+ * the only link, as it is for the pool itself: a seat is never matched to a model by its name. The model is the seat
+ * the pool's watchdog job targets, and only in the seat's own rig. Empty on a database without seat pools.
+ */
+function readSeatPoolModels(db: Database.Database): Map<string, string> {
+  const out = new Map<string, string>();
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'seat_pool_slots'").get()) return out;
+  const slots = db.prepare(
+    `SELECT sl.node_id, n.rig_id, j.target_session
+       FROM seat_pool_slots sl
+       JOIN nodes n ON n.id = sl.node_id
+       JOIN watchdog_jobs j ON j.job_id = sl.pool_job_id
+      WHERE sl.retired_at IS NULL`,
+  ).all() as Array<{ node_id: string; rig_id: string; target_session: string }>;
+  const modelOf = db.prepare(
+    `SELECT n.logical_id, n.rig_id FROM sessions s JOIN nodes n ON n.id = s.node_id
+      WHERE s.session_name = ? ORDER BY s.id DESC LIMIT 1`,
+  );
+  const models = new Map<string, { logical_id: string; rig_id: string } | undefined>();
+  for (const slot of slots) {
+    if (!models.has(slot.target_session)) {
+      models.set(slot.target_session, modelOf.get(physicalSessionName(db, slot.target_session)) as { logical_id: string; rig_id: string } | undefined);
+    }
+    const model = models.get(slot.target_session);
+    if (model && model.rig_id === slot.rig_id) out.set(slot.node_id, model.logical_id);
+  }
+  return out;
 }
 
 /** #2456: the required startup files the seat's current occupant started without, as its handover recorded them. Only
@@ -1540,6 +1576,7 @@ function readInventoryMapFromRows(db: Database.Database, rows: InventoryRow[]): 
   const customPolicyCache = new Map<string, string | null>();
   const launchSnapshotByRig = new Map<string, Snapshot | null>();
   const freshOccupantRelationsByRig = new Map<string, Record<string, string | null>>();
+  const seatPoolModels = readSeatPoolModels(db);                                                 // one seat-pool read
   const out = new Map<string, NodeInventoryEntry[]>();
   for (const row of rows) {
     const entry = buildInventoryEntry(db, row, {
@@ -1553,6 +1590,7 @@ function readInventoryMapFromRows(db: Database.Database, rows: InventoryRow[]): 
       customPolicyCache,
       launchSnapshotByRig,
       freshOccupantRelationsByRig,
+      seatPoolModels,
     });
     let list = out.get(row.rig_id);
     if (!list) { list = []; out.set(row.rig_id, list); }
