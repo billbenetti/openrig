@@ -303,6 +303,8 @@ export interface AppDeps {
   /** The fleet inventory export to enrolled accounts; made after the app (it reads this daemon's routes), started with the
    *  connector. */
   fleetInventory?: import("./domain/network/fleet-inventory.js").FleetInventoryExporter;
+  /** Applies seat-pool plans outside the watchdog tick; stopped with the scheduler. */
+  seatPoolExecutor?: import("./domain/fork-seat-pool-executor.js").ForkSeatPoolExecutor;
   /** B8 / slice-07 A3 — the model-divergence monitor (effective-vs-pinned, four-channel proclaim). */
   modelDivergenceMonitor?: import("./domain/model-divergence/model-divergence-monitor.js").ModelDivergenceMonitor;
   savedSettingsHealth?: import("./domain/saved-settings-health.js").SavedSettingsHealthSource;

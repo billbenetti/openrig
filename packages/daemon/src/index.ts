@@ -908,7 +908,10 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["proof-source-watch", () => deps.proofSourceWatch?.close()],
       ["health-diagnosis", () => deps.healthDiagnosis?.stop()],
       ["saved-settings-health", () => deps.savedSettingsHealth?.stopPolling()],
-      ["watchdog", () => deps.watchdogScheduler?.stop()],
+      ["watchdog", async () => {
+        await deps.watchdogScheduler?.stop();
+        await deps.seatPoolExecutor?.stop();
+      }],
       ["seat-reaper", async () => { deps.seatReaper?.stop(); await deps.seatReaper?.drain(); }],
       ["terminal-reachability", () => deps.terminalReachability?.stop()],
       ["network-connector", () => Promise.all([deps.networkConnector?.stop(), deps.fleetInventory?.stop()])],
