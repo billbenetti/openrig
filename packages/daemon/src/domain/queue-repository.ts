@@ -276,7 +276,7 @@ function joinWakeBodies(members: readonly OutboxEntry[]): string {
 }
 
 /** The actor on the transition routeToFallback writes; the row's own history is how a later reroute finds the line it wrote. */
-const FALLBACK_ACTOR = "system:queue-fallback";
+export const FALLBACK_ACTOR = "system:queue-fallback";
 
 type QueueNote = { actorSession: string; ts: string; transitionNote: string };
 
