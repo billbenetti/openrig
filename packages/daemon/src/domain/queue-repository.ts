@@ -295,7 +295,7 @@ function joinWakeBodies(members: readonly OutboxEntry[]): string {
 }
 
 /** The actor on the transition routeToFallback writes; the row's own history is how a later reroute finds the line it wrote. */
-const FALLBACK_ACTOR = "system:queue-fallback";
+export const FALLBACK_ACTOR = "system:queue-fallback";
 /** A transition that is an explicit redirect of a source: the reroute's own actor, with no identity provenance (a caller's request carries one). */
 function isQueueRedirect(t: { actorSession: string; identityProvenance?: string | null }): boolean {
   return t.actorSession === FALLBACK_ACTOR && t.identityProvenance === null;
