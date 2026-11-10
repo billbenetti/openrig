@@ -372,7 +372,7 @@ The HTTP API also pages: GET /api/watchdog/list?state=&target=&limit=&after= ret
 
   cmd
     .command("show <jobId>")
-    .description("Show one watchdog job")
+    .description("Show one watchdog job; a seat pool's also shows seatPool: its drain (startedAt, deadlineAt, expired) and the seats it still holds")
     .option("--json", "JSON output for agents")
     .action(async (jobId: string, opts: { json?: boolean }) => {
       const deps = getDeps();
@@ -396,7 +396,7 @@ The HTTP API also pages: GET /api/watchdog/list?state=&target=&limit=&after= ret
 
   cmd
     .command("stop <jobId>")
-    .description("Stop a watchdog job (operator-stopped; scheduler skips it). A stopped job stays stopped and can't be turned back on from the CLI (update refuses it). For a seat-pool job, registering the same target again adds a new active job beside the stopped one, which runs the pool until a daemon start retires it (the stopped job wins)")
+    .description("Stop a watchdog job (operator-stopped; scheduler skips it). A stopped job stays stopped and can't be turned back on from the CLI (update refuses it). A seat pool stops once its seats are gone, or once its drain's deadline has passed: the seats it left are listed in leftRunning. For a seat-pool job, registering the same target again adds a new active job beside the stopped one, which runs the pool until a daemon start retires it (the stopped job wins)")
     .option("--reason <text>", "Stop reason (free-form; recorded in terminal_reason)")
     .option("--json", "JSON output for agents")
     .action(async (jobId: string, opts: { reason?: string; json?: boolean }) => {
