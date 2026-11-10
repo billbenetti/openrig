@@ -10146,6 +10146,96 @@ export class QueueRepository {
     return `addressed to ${entry.address}, which ${entry.with.join(", ")} also derives; it can't be shown to be this seat's. Once its owner is known, move it by id with rig queue fallback`;
   }
 
+  /**
+   * Moves a parked (blocked) row whose owner is going away (a seat pool reaps or drains the seat) to
+   * `fallbackDestination`, keeping what wakes it, in one transaction:
+   * - `queue-wait`: its repeating wait resolves its owner at each delivery; it moves as it is.
+   * - `rearmed`: its `--wake-after` timer aimed at the old owner; the move ends that timer, so a new one with the same
+   *   interval and message is armed for the new owner, and the row stays blocked on the same gate (a live row too).
+   * - `blocker`: it waits on a live row, with no timer of its own; that row wakes whoever holds it when it ends, so it
+   *   moves as it is.
+   * - `person`: it waits on a person, whose answer resumes it; it moves as it is.
+   * - `unparked`: nothing would wake it (a gate that isn't a live row, with no timer of its own, or a watchdog attached
+   *   for the old owner): it goes back to pending with a note naming the blocker it had, and the move wakes the new
+   *   owner.
+   * Refused, as routeToFallback refuses, when the row is no longer blocked or no longer addressed to `expectDestination`,
+   * and, as routeToFallback refuses it, a row fenced by a queue transfer (`qitem_fenced`): it is another host's work (D11).
+   */
+  rerouteParked(
+    qitemId: string,
+    fallbackDestination: string,
+    reason: string,
+    opts: { expectDestination?: string } = {},
+  ): { item: QueueItem; park: "blocker" | "person" | "queue-wait" | "rearmed" | "unparked" } {
+    const jobs = this.watchdogJobsRepo ?? new WatchdogJobsRepository(this.db);
+    const routed = this.db.transaction(() => {
+      this.assertNotFenced(qitemId);
+      const ts = new Date().toISOString();
+      const qitem = this.getById(qitemId);
+      if (!qitem) throw new QueueRepositoryError("qitem_not_found", `qitem ${qitemId} not found`);
+      if (qitem.state !== "blocked") {
+        throw new QueueRepositoryError("fallback_state_mismatch", `qitem ${qitemId} is ${qitem.state}, not blocked; it was not rerouted`,
+          { state: qitem.state, destinationSession: qitem.destinationSession });
+      }
+      const blocker = qitem.blockedOn ?? null;
+      const blockerRow = blocker ? this.getById(blocker) : null;
+      const armed = this.wakeRepo.getStatus(qitemId);
+      const armedJob = armed?.kind === "timer" && armed.live ? jobs.getById(armed.ref) : null;
+      const ownTimer = armedJob?.state === "active" && this.wakeRepo.findLiveQitemsByAttachedWatchdog(armedJob.jobId).length === 0
+        ? armedJob : null;
+      // A row parked with both a blocker and a timer (`--on <row> --wake-after <d>`) keeps both: the timer is rearmed.
+      const park = ownTimer && isQueueWait(ownTimer.specYaml) ? "queue-wait" as const
+        : ownTimer?.policy === "periodic-reminder" ? "rearmed" as const
+        : blockerRow && isBlockerLive(blockerRow.state) ? "blocker" as const
+        : blocker && this.isPersonAddress(blocker) ? "person" as const
+        : "unparked" as const;
+      const move = { expectDestination: opts.expectDestination };
+      if (park !== "unparked" && park !== "rearmed") {
+        return { park, ...this.fallbackInTransaction(qitemId, fallbackDestination, reason, { ...move, expectState: "blocked" }, ts) };
+      }
+      if (park === "rearmed") {
+        let message = defaultParkWakeMessage(qitemId);
+        try {
+          const spec = parseYaml(ownTimer!.specYaml) as { message?: unknown; context?: { message?: unknown } } | null;
+          const written = spec?.message ?? spec?.context?.message;
+          if (typeof written === "string" && written.trim()) message = written;
+        } catch { /* the default message */ }
+        const interval = ownTimer!.intervalSeconds;
+        const result = this.fallbackInTransaction(qitemId, fallbackDestination, reason, { ...move, expectState: "blocked" }, ts);
+        const job = jobs.register({
+          policy: "periodic-reminder",
+          specYaml: ["policy: periodic-reminder", "target:", `  session: ${JSON.stringify(fallbackDestination)}`, `message: ${JSON.stringify(message)}`, ""].join("\n"),
+          targetSession: fallbackDestination,
+          intervalSeconds: interval,
+          registeredBySession: FALLBACK_ACTOR,
+        });
+        jobs.recordEvaluation(job.jobId, job.registeredAt, false);
+        this.wakeRepo.record({ transitionId: result.transitionId, qitemId, phase: "armed", kind: "timer", ref: job.jobId, deliveryStatus: null });
+        return { park, ...result };
+      }
+      if (opts.expectDestination !== undefined && !this.resolveSessionAddresses(opts.expectDestination).includes(qitem.destinationSession)) {
+        throw new QueueRepositoryError("fallback_destination_mismatch",
+          `qitem ${qitemId} is addressed to ${qitem.destinationSession}, not ${opts.expectDestination}; it was not rerouted`,
+          { state: qitem.state, destinationSession: qitem.destinationSession });
+      }
+      if (!this.outbox) {
+        throw new QueueRepositoryError("wake_intent_store_unavailable",
+          "unparking a row for its new owner requires an attached wake-intent store to make its wake durable — none attached");
+      }
+      this.db.prepare("UPDATE queue_items SET state = 'pending', blocked_on = NULL, ts_updated = ? WHERE qitem_id = ?")
+        .run(ts, qitemId);
+      this.transitionLog.append({
+        qitemId, state: "pending", actorSession: FALLBACK_ACTOR,
+        transitionNote: `unparked for ${fallbackDestination} (${reason}): its owner ${qitem.destinationSession} is gone and nothing would wake it; it was blocked on ${blocker ?? "nothing"}`,
+      });
+      this.retireParkGeneratedTimer(qitemId, "park_ended:owner-gone");
+      return { park, ...this.fallbackInTransaction(qitemId, fallbackDestination, reason, { ...move, expectState: "pending", wake: true }, ts) };
+    })();
+    this.eventBus.notifySubscribers(routed.event);
+    if (routed.wakeId) this.deliverWakeIntentAfterCommit(routed.wakeId);
+    return { item: this.getByIdOrThrow(qitemId), park: routed.park };
+  }
+
   private getByIdOrThrow(qitemId: string): QueueItem {
     const item = this.getById(qitemId);
     if (!item) {
