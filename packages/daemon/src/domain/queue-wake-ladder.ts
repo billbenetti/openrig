@@ -10,7 +10,7 @@ import { latestHookState, latestHookMovedOn, latestHookPermissionPending, latest
 import { PERMISSION_REQUEST_GRACE_MS } from "./seat-activity-service.js";
 import type { AgentActivity } from "./types.js";
 import type { OperatorDeliveryEngine } from "./gateway/operator-delivery-engine.js";
-import { openPromptRefusals, CLOSE_PREFIX, PARKED_OWNER_POLICY_NAME } from "./policies/parked-owner-consumer.js";
+import { openPromptRefusals, CLOSE_PREFIX, PARKED_OWNER_POLICY_NAME, QUEUE_ONLY_SKIP_RESULT_PREFIX } from "./policies/parked-owner-consumer.js";
 import { findQueueRecovery, recoveryTag, withRecoveryIndex } from "./queue-recovery.js";
 import { nativeAskHoldsPrompt } from "./runner-permissions.js";
 import { HANDED_ON_ROUTE_MINUTES, HANDED_ON_STATE_SQL, handedOnRoutedRow, isHandedOnRow, PROMPT_ROUTED_WORK_PREFIX, RELAY_CLAIMED_PREFIX, RELAY_FOR_PREFIX, RELAY_KEY_PREFIX, RETURN_ROUTE_NOTE_PREFIX, isEpisodeRelay,
@@ -417,6 +417,10 @@ function classifyWakeResult(lastNudgeResult: string | null): WakeMode | null {
   // A claimed row's unconfirmed result is presented as `claimed` (presentedNudgeResult): the claim is pickup, which
   // outranks any wake outcome.
   if (lastNudgeResult === "claimed") return null;
+  // A queue-only seat's wake stays in its queue by the seat's own level (T-006631): nothing was typed and nothing is
+  // owed; the row waits there for the seat to read. It never enters the ladder, as before 0.7.13 read an unrecognised
+  // result as unknown (#3011).
+  if (lastNudgeResult?.startsWith(QUEUE_ONLY_SKIP_RESULT_PREFIX)) return null;
   const outcome = readWakeOutcome(lastNudgeResult);
   if (!outcome) return null;
   switch (outcome.fact) {
