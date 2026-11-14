@@ -4,6 +4,7 @@ import { RigDeliveryDrainStore } from "./rig-delivery-drain.js";
 import { DRAFT_HELD_WAKE_RESULT, PROMPT_ALERT_TAG, WAKE_ESCALATION_TAG, readWakeLadderBackstop, resolveWakeRetryCap } from "./queue-wake-ladder.js";
 import { LADDER_ATTEMPT_PREFIX } from "./queue-stuck-sweep.js";
 import { withUrgentLine } from "./urgent-line.js";
+import { currentParkArmSql } from "./current-park-arm.js";
 import { quietCustodyBackstop, quietHoldCustody } from "./quiet-hold-custody.js";
 import type Database from "better-sqlite3";
 import { cooperativeReadFile, readRowsCooperatively } from "./execution-candidate-reader.js";
@@ -5439,7 +5440,10 @@ export class QueueRepository {
       if (effectiveBlockedOn === input.qitemId) {
         throw new QueueRepositoryError("wake_self_blocker", "a repeating wait must name an upstream blocker, not its own packet");
       }
-      const oldWake = this.wakeRepo.getStatus(input.qitemId);
+      // The wait of the CURRENT park only (T-007715): read before this transition is appended, so a re-park
+      // blocked → blocked reuses its own wait, and a park after leaving `blocked` never inherits a past park's job
+      // (its doubled interval and old notice), even one a former attachment kept alive.
+      const oldWake = this.wakeRepo.getCurrentParkStatus(input.qitemId);
       const job = armQueueWait(this.db, jobsRepo, {
         // Reusing a shared job would rewrite the attachment's schedule and packet.
         previousJobId: oldWake?.kind === "timer" && this.wakeRepo.findLiveQitemsByAttachedWatchdog(oldWake.ref).length === 0
@@ -5730,6 +5734,9 @@ export class QueueRepository {
    * Non-live jobs are left alone, so calling this twice is harmless.
    */
   private retireParkGeneratedTimer(qitemId: string, reason: string): void {
+    // The RAW latest arm (T-007715): this runs after the exit transition is appended, when the park is no longer the
+    // current one. Whether another row's attachment still holds the job is the current-park rule
+    // (findLiveQitemsByAttachedWatchdog).
     const armed = this.wakeRepo.getStatus(qitemId);
     if (armed?.kind !== "timer" || !armed.live) return;
     // An explicit --wake-watchdog attachment gives another continuation custody
@@ -5818,8 +5825,11 @@ export class QueueRepository {
     return dependentEvents;
   }
 
+  /** What wakes this parked row now: its CURRENT park's wake (QueueWakeRepository.getCurrentParkStatus), never an
+   *  earlier park's job. The read for every diagnosis and backstop (rig parked, activity, the stuck sweep, the wake
+   *  ladder); the exit mechanisms below read the raw latest arm on purpose. */
   getParkWakeStatus(qitemId: string): ParkWakeStatus | null {
-    return this.wakeRepo.getStatus(qitemId);
+    return this.wakeRepo.getCurrentParkStatus(qitemId);
   }
 
   /** Read a parked row and its wake in one synchronous database snapshot. */
