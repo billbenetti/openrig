@@ -399,6 +399,7 @@ it("--replace stays a plain flag: today's `enroll --replace <code>` keeps its co
 });
 
 it("an env bearer rotated away (T-007930): connect and disconnect retry once with the operator bearer file and go through", async () => {
+  vi.stubEnv("OPENRIG_PORT", "19731"); // the daemon of this home (its state file) is the configured one: the retry goes to it
   app = routesWith("op-secret");
   const out = vi.spyOn(console, "log").mockImplementation(() => {});
   const err = vi.spyOn(console, "error").mockImplementation(() => {});
