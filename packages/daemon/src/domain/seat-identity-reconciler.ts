@@ -20,6 +20,7 @@ import { RESERVED_HOST_IDS, validateHostRegistry } from "./hosts/hosts-registry-
 import { communityHarnessOf } from "./built-in-runtimes.js";
 import { sessionCommunityHarnessSelect, sessionCommunityRunnerSelect, recordedRunner } from "./session-registry.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
+import { runSyncSiteWhenSlow } from "./sync-site-wrap.js";
 
 /** Default identity-reconcile cadence: 5s. Process identity changes rarely
  *  (a seat's pane/process is stable for its whole life), and the check is
@@ -318,7 +319,7 @@ export class SeatIdentityReconciler {
     }
   }
 
-  private async reconcileSweep(generation: number): Promise<void> {
+  private sweepPrologue() {
     const seats = this.runningSeats();
     const registry = new SessionRegistry(this.db);
     const occupantGenerations = new Map(seats.map(seat => [seat.node_id, registry.currentOccupantTenure(seat.node_id)?.generationUuid ?? null]));
@@ -347,6 +348,14 @@ export class SeatIdentityReconciler {
     }));
     // Prune verdicts for nodes no longer running (keep the table bounded), except a released seat's.
     this.store.pruneExcept([...seats.map((s) => s.node_id), ...released]);
+    return { seats, grants, observedGrants, occupantGenerations };
+  }
+
+  private async reconcileSweep(generation: number): Promise<void> {
+    // T-010230: the sweep is async; only its synchronous stretches are named (the whole sweep would only time its
+    // first stretch), each in the slow-operation log when it took the slow threshold.
+    const { seats, grants, observedGrants, occupantGenerations } =
+      runSyncSiteWhenSlow("seat_identity.sweep_prologue", () => this.sweepPrologue());
     if (seats.length === 0) return;
 
     // One tmux availability probe per poll. If tmux is entirely unreachable
@@ -381,11 +390,14 @@ export class SeatIdentityReconciler {
         if (generation !== this.generation) return;
         const gone = absent && !elsewhere;
         if (!this.selectionIsCurrent(seat)) continue;
-        const published = this.store.upsert(gone ? this.sessionMissingVerdict(seat, probeAt)
-          : this.tmuxUnavailableVerdict(seat, probeAt, !elsewhere && probe?.state !== "present"));
-        // As on the observed path below: the run whose grant was captured before this sweep has ended.
-        const observedGrant = observedGrants.get(seat.node_id);
-        if (published && gone && observedGrant) grants!.revoke({ grantId: observedGrant.grantId }, "runner_exit_observed");
+        // T-010230: the per-seat probes await, so only the synchronous persist is named.
+        runSyncSiteWhenSlow("seat_identity.tmux_unavailable", () => {
+          const published = this.store.upsert(gone ? this.sessionMissingVerdict(seat, probeAt)
+            : this.tmuxUnavailableVerdict(seat, probeAt, !elsewhere && probe?.state !== "present"));
+          // As on the observed path below: the run whose grant was captured before this sweep has ended.
+          const observedGrant = observedGrants.get(seat.node_id);
+          if (published && gone && observedGrant) grants!.revoke({ grantId: observedGrant.grantId }, "runner_exit_observed");
+        });
       }
       await this.refreshBackgroundEvidence(seats, null, occupantGenerations, generation, sharedCensus);
       return;
@@ -509,12 +521,15 @@ export class SeatIdentityReconciler {
         if (!this.selectionIsCurrent(seat)) continue;
         // #3895: an unchanged verdict is not rewritten (a WAL append per seat per tick), but only while the stored
         // observation still orders after every event its readers compare observed_at with; it then counts as accepted.
-        if (!this.unchangedAndCurrent(seat, verdict) && !this.store.upsert(verdict)) continue;
-        const observedGrant = observedGrants.get(seat.node_id);
-        if (observedGrant && (verdict.verdict === "pane_missing"
-          || (verdict.verdict === "mismatch" && verdict.reason === "process_identity_mismatch" && observedGrant.shellExitConfirmed))) {
-          grants!.revoke({ grantId: observedGrant.grantId }, "runner_exit_observed");
-        }
+        // The fork's T-010230: the write and the revoke are one named slow site.
+        runSyncSiteWhenSlow("seat_identity.persist_verdict", () => {
+          if (!this.unchangedAndCurrent(seat, verdict) && !this.store.upsert(verdict)) return;
+          const observedGrant = observedGrants.get(seat.node_id);
+          if (observedGrant && (verdict.verdict === "pane_missing"
+            || (verdict.verdict === "mismatch" && verdict.reason === "process_identity_mismatch" && observedGrant.shellExitConfirmed))) {
+            grants!.revoke({ grantId: observedGrant.grantId }, "runner_exit_observed");
+          }
+        });
       } catch {
         if (generation !== this.generation) return;
         if (!this.selectionIsCurrent(seat)) continue;

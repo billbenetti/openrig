@@ -58,6 +58,7 @@ import { startSeatPollers } from "./domain/seat-activity-service.js";
 import { startIdentityReconciler } from "./domain/seat-identity-reconciler.js";
 import { vendoredCorePluginDir } from "./domain/claude-core-plugin-env.js";
 import { followPollIntervals } from "./domain/live-poll-intervals.js";
+import { startLongGcObserver } from "./domain/sync-site-wrap.js";
 import {
   ensureOpenRigInstance,
   formatInstanceInitializationConflicts,
@@ -749,6 +750,8 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
   // recovery starts once both are up, whichever comes last.
   let windowsControlPublished = false;
   let retentionTimer: ReturnType<typeof setInterval> | null = null;
+  // T-010230: the long GCs named in the slow-operation log (the WAL checkpoint stays with the upstream's, #3958)
+  const stopLongGcObserver = deps.slowOpRecorder ? startLongGcObserver() : undefined;
   let stuckSweepTimer: { stop(): void } | null = null;
   let pollIntervals: { stop(): void } | null = null;
   let wakeLadderScheduler: WakeLadderScheduler | null = null;
@@ -918,7 +921,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["periodic-snapshot", () => deps.periodicSnapshotScheduler?.stop()],
       ["gateway", () => deps.gatewaySubsystem?.stop()],
       ["wake-ladder", () => wakeLadderScheduler?.stop()],
-      ["event-loop-monitor", () => eventLoopMonitor.stop()],
+      ["event-loop-monitor", () => { eventLoopMonitor.stop(); stopLongGcObserver?.(); }],
       ["host-cpu-sampler", () => deps.hostResources?.stop()],
       // Before the connections close: an open queue wait (rig queue wait, a read's waitSeconds) holds its request for up to
       // 50 s, so it answers now with what's there, and its caller gets an answer rather than a cut connection.
