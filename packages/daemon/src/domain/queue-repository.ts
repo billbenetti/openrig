@@ -108,6 +108,7 @@ import type { QueueWakeFacts } from "./draft-aware-delivery.js";
 import { derivePickup, INBOX_CHECKIN_WRITE_INTERVAL_MS, isTerminalPickupState, readPickupCompaction, type PickupCompactionReader, type PickupReceipt } from "./queue-pickup.js";
 import { withRecoveryIndex } from "./queue-recovery.js";
 import { lastMeaningfulTransition, lastMeaningfulTransitionMany, meaningfulFor, readWaitingView, WaitingStatements, type WaitingView, type NetworkWait, type WaitingActivityReader, type WaitingReads } from "./queue-waiting.js";
+import { CLOSED_STATE_PREDICATE } from "../db/migrations/170_queue_list_receipt_and_state_indexes.js";
 import { isTypedGateBlocker, typedGateBlockerPrefix } from "@openrig/work-rules/queue-blocker";
 import { networkContinuationBlocker } from "./network/network-continuation-blocker.js";
 export { TYPED_GATE_BLOCKER_PREFIXES, isTypedGateBlocker, typedGateBlockerPrefix } from "@openrig/work-rules/queue-blocker";
@@ -1205,6 +1206,9 @@ function defaultHostedMembers(): RosterMember[] {
 
 /** A session's latest read of its own pending inbox: when it was seen, never seen, or unknown (the record can't be read). */
 export type InboxCheckIn = { state: "seen"; at: string } | { state: "never" } | { state: "unknown" };
+
+/** The states the listing's active-first order puts first (its CASE WHEN state IN (...) THEN 0). */
+const OPEN_LISTING_STATES: ReadonlySet<string> = new Set(["pending", "in-progress", "blocked"]);
 
 export class QueueRepositoryError extends Error {
   readonly code: string;
@@ -8074,7 +8078,12 @@ export class QueueRepository {
     const params: unknown[] = [];
     const tags = exactTagValues(opts?.tag);
     const tagTable = tags.length > 0 && this.hasQueueItemTagsTable;
-    const useActiveFirst = !!(opts?.rig || opts?.asSession || opts?.activeOnly);
+    // T-009903 (fork): with a state filter whose states are all open, or all closed, the active-first key is the same
+    // for every row, so it leaves the order (and lets a dense tag's list walk the index); see the closed-state term below.
+    const filterStates = opts?.state ? (Array.isArray(opts.state) ? opts.state : [opts.state]) : undefined;
+    const allClosed = !!filterStates && filterStates.length > 0 && filterStates.every((s) => !OPEN_LISTING_STATES.has(s));
+    const allOpen = !!filterStates && filterStates.length > 0 && filterStates.every((s) => OPEN_LISTING_STATES.has(s));
+    const useActiveFirst = !!(opts?.rig || opts?.asSession || opts?.activeOnly) && !allOpen && !allClosed;
     // A dense tag's list walks the timestamp index and stops at the limit; a sparse tag's reads its few rows and sorts
     // them. An active-first order or a list with no limit can't stop early on any plan, so those read the tagged rows.
     const walk = tagTable && limit > 0 && !useActiveFirst && this.walksDenseTags(tags, limit);
@@ -8121,6 +8130,11 @@ export class QueueRepository {
       params.push(...addresses, ...addresses);
     }
     pushFollowThroughFilters(opts, conditions, params);
+    // T-009903: with a state filter whose states are all open, or all closed, the active-first key is the same for every
+    // row; left in, it keeps SQLite from reading the rows newest first by an index and sorts them all (~85 000 for
+    // "done", ~200 ms) to return the first LIMIT. A filter of closed states only also gets its redundant term, which lets
+    // SQLite read them newest first by the closed-rows index (idx_queue_items_closed_created)
+    if (allClosed) conditions.push(CLOSED_STATE_PREDICATE);
 
     const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
     const columns = opts?.compact ? this.compactColumns() : "*";
