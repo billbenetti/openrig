@@ -40,6 +40,7 @@ import type { ProviderService } from "./domain/provider/provider-service.js";
 import { SettingsStore } from "./domain/user-settings/settings-store.js";
 import { startSeatPollers } from "./domain/seat-activity-service.js";
 import { startIdentityReconciler } from "./domain/seat-identity-reconciler.js";
+import { startLongGcObserver } from "./domain/sync-site-wrap.js";
 import {
   ensureOpenRigInstance,
   formatInstanceInitializationConflicts,
@@ -454,6 +455,8 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
   // once after the first successful bind callback fires.
   let monitorsStarted = false;
   let retentionTimer: ReturnType<typeof setInterval> | null = null;
+  // T-010230: the long GCs named in the slow-operation log (the WAL checkpoint stays with the upstream's, #3958)
+  const stopLongGcObserver = deps.slowOpRecorder ? startLongGcObserver() : undefined;
   let stuckSweepTimer: { stop(): void } | null = null;
   let wakeLadderScheduler: WakeLadderScheduler | null = null;
   // P7 — lifecycle heartbeat: advance last-seen every tick while running.
@@ -575,7 +578,7 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["periodic-snapshot", () => deps.periodicSnapshotScheduler?.stop()],
       ["gateway", () => deps.gatewaySubsystem?.stop()],
       ["wake-ladder", () => wakeLadderScheduler?.stop()],
-      ["event-loop-monitor", () => eventLoopMonitor.stop()],
+      ["event-loop-monitor", () => { eventLoopMonitor.stop(); stopLongGcObserver?.(); }],
       ["connections", () => Promise.all(servers.map((srv) => closeHttpServer(srv)))],
       // After the last request: the tmux control client ends and its session goes with it.
       ["tmux-control", () => deps.tmuxAdapter.closeControlClient()],
