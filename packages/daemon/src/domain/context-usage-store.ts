@@ -26,7 +26,8 @@ export interface ContextUsageStoreOpts {
   codexHomeDir?: string | null;
   /** Explicit CODEX_HOME. codexHomeDir above is the legacy OS-home input. */
   codexHome?: string;
-  /** Legacy option retained for callers; ownership no longer follows timestamps. */
+  /** Legacy option retained for callers; ownership no longer follows timestamps. The fork's seat pool still reads it
+   *  for a sidecar whose owner the ownership rule can't tell (readSidecarForNode). */
   resolveOccupantBootAt?: (nodeId: string) => string | null;
   /** Resolve the current writer generation; defaults to the session registry. */
   resolveOccupantGeneration?: (nodeId: string) => string | null;
@@ -144,6 +145,7 @@ export class ContextUsageStore {
 
   private readonly runnerObservations?: Pick<AgentActivityStore, "getRunnerObservation">;
   private readonly resolveOccupantGeneration?: (nodeId: string) => string | null;
+  private readonly resolveOccupantBootAt?: (nodeId: string) => string | null;
   /** Readonly connections to Codex state databases, kept across reads. The context monitor looks up every Codex
    *  seat's thread on every poll; opening a database costs far more than the lookup, and a readonly open of a WAL
    *  database no other process holds rebuilds its index. A connection is reused only while its path names the same file. */
@@ -160,6 +162,7 @@ export class ContextUsageStore {
     this.codexHomeDir = opts.codexHomeDir ?? safeHomeDir();
     this.codexHome = opts.codexHome;
     this.resolveOccupantGeneration = opts.resolveOccupantGeneration;
+    this.resolveOccupantBootAt = opts.resolveOccupantBootAt;
   }
 
   private ownershipReason(nodeId: string, identity: { sessionId?: string | null; sessionName?: string | null; occupantGeneration?: string | null }): ContextUnknownReason | null {
@@ -224,6 +227,41 @@ export class ContextUsageStore {
     const result = this.readSidecar(sessionName);
     if (!result.ok) return this.unknownUsage(result.reason);
     return this.normalizeSample(result.data);
+  }
+
+  /**
+   * The disk sidecar of a node's live occupant, normalized. The seat pool reads this to keep a seat past its context
+   * limit from a row (T-012383); the freshness of the sample is the caller's to judge. A sample another occupant left
+   * under the same name reads as unknown:
+   * - first by the ownership rule the stored samples get (#4825's contextSampleOwnership): another generation
+   *   ("stale_generation") or another native session ("session_mismatch"); its own reads as known;
+   * - where that rule can't tell the owner (no session row, a tenure not known, nothing to match), by the fork's earlier
+   *   guards: a recorded generation other than the live occupant's, or, with none recorded, a sample taken before the
+   *   live occupant booted ("stale_generation"). An unknown that passes them stays known, as before the port.
+   * (v0.8.0 port, T-035222: the upstream removed isPriorGenerationReading, the guard this was written on.)
+   */
+  readSidecarForNode(nodeId: string, sessionName: string): ContextUsage {
+    const usage = this.readAndNormalize(sessionName);
+    if (usage.availability !== "known") return usage;
+    const owner = contextSampleOwnership(this.db, nodeId, usage, undefined, this.resolveOccupantGeneration);
+    if (owner === "current") return usage;
+    if (owner === "foreign_generation") return this.unknownUsage("stale_generation");
+    if (owner === "foreign_session") return this.unknownUsage("session_mismatch");
+    const live = this.resolveOccupantGeneration?.(nodeId) ?? null;
+    if (live && usage.occupantGeneration) return usage.occupantGeneration === live ? usage : this.unknownUsage("stale_generation");
+    return this.sampledBeforeBoot(nodeId, usage.sampledAt) ? this.unknownUsage("stale_generation") : usage;
+  }
+
+  /** Whether a sample was taken before the node's live occupant booted; false when either time is unknown (never treat
+   *  unknown as stale). boot_at is SQLite datetime('now') (UTC, no zone marker), so it is parsed as UTC. */
+  private sampledBeforeBoot(nodeId: string, sampledAt: string | null | undefined): boolean {
+    if (!sampledAt) return false;
+    const bootAt = this.resolveOccupantBootAt?.(nodeId) ?? null;
+    if (!bootAt) return false;
+    const sampled = Date.parse(sampledAt);
+    const boot = parseSqliteUtcMs(bootAt);
+    if (Number.isNaN(sampled) || Number.isNaN(boot)) return false;
+    return sampled < boot;
   }
 
   /** Read the latest Codex token_count event for a thread and normalize it. */
