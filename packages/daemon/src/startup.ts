@@ -190,6 +190,7 @@ import { makeWorkflowKeepalivePolicy } from "./domain/policies/workflow-keepaliv
 import { makeIdleGateQitemPolicy } from "./domain/policies/idle-gate-qitem.js";
 import { makeParkedOwnerConsumerPolicy, makeRigAnchor, PARKED_OWNER_POLICY_NAME, parkedOwnerSpecYaml } from "./domain/policies/parked-owner-consumer.js";
 import { makeSeatPoolPolicy } from "./domain/policies/seat-pool.js";
+// Fork (T-018881): the fork's pool, which the engine runs as `fork-seat-pool`; the import above is the upstream's.
 import {
   makeSeatPoolPolicy as makeForkSeatPoolPolicy, parseSeatPoolSpec, seatPoolOutOfUsage, type SeatPoolSpec,
 } from "./domain/policies/fork-seat-pool.js";
@@ -2901,7 +2902,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     const seatPoolRegistration = { db, rigRepo, jobsRepo: watchdogJobsRepoInstance, warn: (message: string) => console.warn(message) };
     lateSeatPoolArm.fn = (nodeId) => armSeatPoolOnLaunch(seatPoolRegistration, nodeId, seatPoolArmed);
     // Fork seat pools (fork-seat-pool.ts, fork-seat-pool-executor.ts), beside the upstream pool above: the fork's
-    // seat-pool policy plans, and this executor adds, launches, drains, reaps and removes the seats, moves waiting rows
+    // fork-seat-pool policy plans, and this executor adds, launches, drains, reaps and removes the seats, moves waiting rows
     // and wakes the seats holding them outside the scheduler tick, through the same services the member, launch, stop,
     // clean, node and queue routes use.
     const forkSeatPoolSlots = new ForkSeatPoolSlots(db);
