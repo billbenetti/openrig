@@ -36,7 +36,11 @@ psRoutes.get("/resources", async (c) => {
   // sample or blocks the event loop. A daemon built without the sampler (a test harness) leaves the three out.
   const hostResources = c.get("hostResources" as never) as HostResources | undefined;
   const host = hostResources ? await hostResources.read() : undefined;
-  return projectionLane.run(() => {
+  return projectionLane.run(async () => {
+    // T-010231: the seats' database read runs on the read worker (off the event loop); the rest is in-memory. Same sum
+    // as the upstream's countRunningSeats (#3636, pinned equal in ps-projection.test.ts), without the inventory fold on
+    // the loop: on this setup nearly every rig has a running seat, so skipping idle rigs saves almost nothing.
+    const entries = await psService.getEntriesOffLoop({ includeArchived: true, archivedOnly: false });
     const cpuCount = availableParallelism();
     const load = platform() === "win32" ? null : loadavg();
     return c.json({
@@ -44,7 +48,7 @@ psRoutes.get("/resources", async (c) => {
       loadAverage: load, loadPerCpu: load ? load.map((value) => value / cpuCount) : null,
       // Forced archival can hide a rig without stopping its seats. Host load
       // measurements must count those running processes as well.
-      runningSeats: psService.countRunningSeats(),
+      runningSeats: entries.reduce((n, entry) => n + entry.runningCount, 0),
       capture: getTranscriptCaptureStats(),
       polls: {
         seatActivity: pollCadence(c, SEAT_POLL_INTERVAL_KEY, "seatActivityService"),
