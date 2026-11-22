@@ -22,6 +22,7 @@ import { communityHarnessOf } from "./built-in-runtimes.js";
 import { sessionCommunityHarnessSelect, sessionCommunityRunnerSelect, recordedRunner } from "./session-registry.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import { runSyncSiteWhenSlow } from "./sync-site-wrap.js";
+import { withProcessCaller } from "./process-caller.js";
 
 /** Default identity-reconcile cadence: 5s. Process identity changes rarely
  *  (a seat's pane/process is stable for its whole life), and the check is
@@ -870,7 +871,8 @@ export class SeatIdentityReconciler {
     if (this.timer) return;
     this.pollIntervalMs = intervalMs;
     this.timer = setInterval(() => {
-      void this.reconcileAll().catch((error) => {
+      // T-018092: telemetry attribution of the sweep's process reads.
+      void withProcessCaller("reconciler", () => this.reconcileAll()).catch((error) => {
         console.error("[seat-identity] reconciliation failed", error);
       });
     }, intervalMs);
