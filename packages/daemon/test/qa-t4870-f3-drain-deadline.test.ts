@@ -386,12 +386,12 @@ class Harness {
 
   // ---- the job ---------------------------------------------------------------------------------------------------
   specYaml(context: Record<string, unknown>): string {
-    return JSON.stringify({ policy: "seat-pool", target: { session: MODEL }, context });
+    return JSON.stringify({ policy: "fork-seat-pool", target: { session: MODEL }, context });
   }
 
   register(context: Record<string, unknown>): void {
     this.jobId = this.jobs.register({
-      policy: "seat-pool", specYaml: this.specYaml(context), targetSession: MODEL, intervalSeconds: 30, registeredBySession: LEAD,
+      policy: "fork-seat-pool", specYaml: this.specYaml(context), targetSession: MODEL, intervalSeconds: 30, registeredBySession: LEAD,
     } as never).jobId;
   }
 
