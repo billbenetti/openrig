@@ -55,10 +55,21 @@ describe("183_fork_seat_pool_policy_id (T-018881)", () => {
   });
   afterEach(() => db.close());
 
-  it("sorts after every other migration, the upstream's 182 included", () => {
-    const names = ALL_MIGRATIONS.map((m) => m.name).sort((a, b) => a.localeCompare(b));
-    expect(names.at(-1)).toBe(forkSeatPoolPolicyIdSchema.name);
-    expect(ALL_MIGRATIONS.at(-1)).toBe(forkSeatPoolPolicyIdSchema);
+  // T-027576: on v0.7.28 the upstream's migrations run past 183 (to 207), so the 183 no longer sorts last. What it needs is
+  // to run after every migration that shapes the jobs it rewrites (the upstream's 178 seat pool and 182 included), and
+  // that no migration after it touches `watchdog_jobs` again, so nothing after it can undo the move.
+  it("sorts after the upstream's 178 seat pool and 182, and no migration after it touches watchdog_jobs", () => {
+    const names = ALL_MIGRATIONS.map((m) => m.name);
+    const at = names.indexOf(forkSeatPoolPolicyIdSchema.name);
+    expect(ALL_MIGRATIONS[at]).toBe(forkSeatPoolPolicyIdSchema);
+    const seatPool = names.findIndex((n) => n.startsWith("178_seat_pool"));
+    const blockedOn = names.findIndex((n) => n.startsWith("182_"));
+    expect(Math.min(seatPool, blockedOn)).toBeGreaterThanOrEqual(0);
+    expect(at).toBeGreaterThan(Math.max(seatPool, blockedOn));
+    const before = ALL_MIGRATIONS.slice(0, at).filter((m) => /watchdog_jobs/i.test(m.sql)).map((m) => m.name);
+    expect(before.length).toBeGreaterThan(0);
+    const after = ALL_MIGRATIONS.slice(at + 1).filter((m) => /watchdog_jobs/i.test(m.sql)).map((m) => m.name);
+    expect(after).toEqual([]);
   });
 
   it("(a) moves a VM pool job to fork-seat-pool in the column and the spec, and the fork's policy is the one that evaluates it", async () => {
