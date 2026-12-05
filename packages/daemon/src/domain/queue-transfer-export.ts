@@ -30,8 +30,10 @@ export const QUEUE_TRANSFER_COLUMNS = {
     "evidence_ref_roots",
   ],
   // 025:17–24, 067:15, 140:15, 076:11–12, 205. Archive base and archived_at 054:38–46; additions 082:7, 140:16, 076:13–14, 205.
+  // Fork 174_queue_transitions_blocked_on (T-012748): the gate of a blocked transition, live and archived; NULL otherwise.
   queue_transitions: ["transition_id", "qitem_id", "ts", "state", "transition_note", "actor_session", "closure_reason",
-    "closure_target", "identity_provenance", "identity_principal", "owner_notification_kind", "owner_notification_level", "writer_runtime"],
+    "closure_target", "identity_provenance", "identity_principal", "owner_notification_kind", "owner_notification_level", "writer_runtime",
+    "blocked_on"],
   // 073:10–15
   queue_transition_wakes: ["transition_id", "qitem_id", "phase", "wake_kind", "wake_ref", "delivery_status"],
   // 037:59–71, 065:18
