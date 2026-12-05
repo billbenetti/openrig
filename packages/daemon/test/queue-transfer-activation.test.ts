@@ -128,6 +128,25 @@ it("preserves optional writer runtimes in both live and archived v2 history", ()
   expect(imported.every(row => row.actorSession === "a@old")).toBe(true);
 });
 
+// T-027576 (fork migration 174, T-012748): the gate of each blocked transition crosses the transfer in live and archived
+// history; a transition that was not blocked keeps its NULL.
+it("preserves the fork's blocked_on gate of each transition in both live and archived v2 history", () => {
+  const input = stage("blocked", false, `
+    INSERT INTO queue_transitions (transition_id, qitem_id, ts, state, actor_session, blocked_on)
+    VALUES (50, 'qitem-a', '2', 'blocked', 'a@old', 'external:gate-live');
+    INSERT INTO queue_transitions_archive (transition_id, qitem_id, ts, state, actor_session, archived_at, blocked_on)
+    VALUES (48, 'qitem-a', '1a', 'pending', 'a@old', '3', NULL),
+           (49, 'qitem-a', '1b', 'blocked', 'a@old', '3', 'external:gate-archived');
+  `, "external:gate-live");
+  service.activate(input);
+  const gates = db.prepare<[], { ts: string; blocked_on: string | null }>(`SELECT ts, blocked_on FROM (
+      SELECT t.ts, t.blocked_on, t.transition_id FROM queue_transitions t
+      UNION ALL SELECT a.ts, a.blocked_on, a.transition_id FROM queue_transitions_archive a)
+    WHERE transition_id IN (SELECT transition_id FROM queue_transfer_transition_origins) ORDER BY ts`).all();
+  expect(gates).toEqual([{ ts: "1a", blocked_on: null }, { ts: "1b", blocked_on: "external:gate-archived" },
+    { ts: "2", blocked_on: "external:gate-live" }]);
+});
+
 it.each([false, true])("keeps source timer evidence as history without a local timer (fired=%s)", fired => {
   const input = stage("blocked", false, `INSERT INTO queue_transitions (transition_id, qitem_id, ts, state, actor_session)
     VALUES (50, 'qitem-a', '1', 'blocked', 'a@old'), (51, 'qitem-a', '2', 'blocked', 'a@old');
