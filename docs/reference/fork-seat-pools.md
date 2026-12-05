@@ -55,6 +55,7 @@ context:
     busy_orphan_max_age_s: 43200    # only with busy_processes: the oldest a process that left the pane's tree may be and still hold the seat (60..172800, default 43200)
     max_open_rows: 4                # a seat with up to this many open rows, ALL parked on its own waits, may receive (1..20, default 1)
     refused_cooldown_s: 1800        # a parked seat that gave a row straight back untaken gets no row as parked for this long, or until its open rows change; above 0, a row is also kept from a seat that gave it back (0..86400, default 1800; 0: off)
+    give_back_tags: [contexto-do-slot]  # a row the seat took and then handed back to the model on a row with one of these tags is its refusal too (default [contexto-do-slot]; []: off)
   return_long_gates:                # absent (the default): off; see "A seat holding only a long wait"
     gates: [external:github-review] # required: the long waits, each external:<name> (1..32)
     min_blocked_s: 1800             # how long each row must have been blocked, unbroken, on these gates (0..604800, default 1800)
@@ -332,7 +333,12 @@ to one of the model's addresses, or a reroute of the queue's fallback from the s
 own drain or reap) with no move to in-progress in between (a claim, or `--state in-progress`). The reroute records no
 caller, so a reroute to the model of a row the seat held counts whoever made it (the seat, a lead, a coord, a routine); a
 handoff or a reroute to anyone but the model is routing, not a refusal, and a seat that took the row and handed it on
-later is no refusal either. A free seat (no open row) that gives back a row the pool moved to it as free is remembered
+later is no refusal either, save one case: a seat that took the row (a move to in-progress) and then handed it back to the
+model on a row carrying one of `give_back_tags` (absent: `[contexto-do-slot]`; `[]` turns it off) refused it, as if it
+had given it back untaken. A seat that claims every row before it parks it would otherwise never refuse one, and the pool
+moved the row it gave back for its context straight back to it (s636, 28/11: given back at 06:33:30Z, moved to the
+same seat again at 06:36:35Z; T-028041). The tag counts only on a handoff to the model: a tag inherited on a delivery or
+a routing to anyone else is no refusal, and a reroute after the claim is none either. A free seat (no open row) that gives back a row the pool moved to it as free is remembered
 the same way for that row (the seat itself keeps receiving other rows: see **The row** below).
 
 - **The seat:** when the latest row moved to it as parked went back that way, the seat is out of the parked receivers
