@@ -6,9 +6,10 @@ import { SLOW_OPERATION_MAX_FILES, SLOW_OPERATION_RETENTION_MS, SLOW_OPERATION_R
 const dirs: string[] = [];
 afterEach(() => { vi.restoreAllMocks(); for (const p of dirs.splice(0)) fs.rmSync(p, { force: true, recursive: true }); });
 // T-027576: the fork keeps 6 rotated files and, past them, any file younger than a day, up to 32 (T-009903). This
-// fixture bounds the files by the count alone, as the upstream recorder does (3 rotated, no retention by age), so
-// the 4-file ceiling below still holds; the fork's default is pinned by the last test.
-const BOUNDED = { rotationCount: 3, retentionMs: 0 };
+// fixture bounds the files by the count alone, as the upstream recorder does (3 rotated, no retention by age): the
+// ceiling of 3 drops a 4th rotated file without reading its mtime, so the 4-file ceiling below holds whatever the
+// clock; the fork's default is pinned by the last test.
+const BOUNDED = { rotationCount: 3, retentionMs: 0, maxFiles: 3 };
 function fixture(options = {}) { const dir = fs.mkdtempSync(path.join(os.tmpdir(), "request-records-")); dirs.push(dir); const file = path.join(dir, "slow.jsonl"); return { dir, file, recorder: new SlowOpRecorder({ logPath: file, ...BOUNDED, ...options }) }; }
 function rows(file: string) { return fs.readFileSync(file, "utf8").trim().split("\n").map(s => JSON.parse(s)); }
 it("writes fast diagnostic events asynchronously with bounded backlog, explicit drops and private rotation", async () => {

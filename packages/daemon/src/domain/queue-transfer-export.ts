@@ -189,6 +189,8 @@ export function readQueueTransfer(db: Database.Database, selection: QueueExportS
               closureReason: transition.closure_reason as string | null | undefined, transitionNote: transition.transition_note as string | null })
               ?? (linkNote ? REPLY_LINKED_NOTE_PREFIX : null);
             transition.identity_principal = null;
+            // The fork's gate of each park goes with the row's blocked_on, as the erasure clears it (queue-erasure.ts).
+            transition.blocked_on = null;
             scrubClosureTarget(transition);
           }
         });
