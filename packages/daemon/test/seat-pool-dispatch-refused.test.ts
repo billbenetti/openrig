@@ -36,6 +36,7 @@ import {
   planSeatPool,
   seatPoolCanReceive,
   seatPoolRefusedCooldown,
+  seatPoolGiveBackTags,
   type ParkFacts,
   type SeatPoolIntent,
   type SeatPoolSlotView,
@@ -831,5 +832,168 @@ describe("seat pool: refused_cooldown_s and the parked refusal (pure)", () => {
     expect(seatPoolCanReceive(spec(1800), view({ at: ago(1801), openRowIds: ["a", "b"] }), NOW)).toBe("parked");
     expect(seatPoolCanReceive(spec(1800), view({ at: ago(60), openRowIds: ["a", "c"] }), NOW)).toBe("parked");
     expect(seatPoolCanReceive(spec(0), view({ at: ago(60), openRowIds: ["a", "b"] }), NOW)).toBe("parked");
+  });
+});
+
+// T-028041 (T-023555 item b): a seat of the Billverso pool always claims a row before it parks it, so a row it gave back
+// AFTER the claim, saying its context is the reason (the tag contexto-do-slot on the row it hands to the model), counted
+// as no refusal: refusedBy stayed empty and the planner handed the same row straight back to that seat (s636, 28/11:
+// qitem-20261128063400-86e7de81, given back at 06:33:30Z, was moved to s636 again at 06:36:35Z). A row handed on with
+// the tag only inherited, to anyone but the model (a delivery, a routing: 5 of the 10 rows of the diagnosis), is still no
+// refusal; nor is a row handed back to the model after the claim without the tag.
+describe("seat pool: a row given back to the model after the claim, tagged contexto-do-slot, is that seat's refusal (T-028041)", () => {
+  let h: Harness;
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    h = new Harness();
+  });
+  afterEach(async () => {
+    await h.executor.stop();
+    h.db.close();
+    vi.useRealTimers();
+  });
+
+  const GIVE_BACK = ["tarefa-nova", "contexto-do-slot"];
+
+  /** The seat claims its pending row (the one the pool just moved to it), parks it on its own ceiling, as the slot
+   *  does (external:suite-flock-teto-<slot>), and later hands it back to the model with `tags`. */
+  async function claimParkAndGiveBack(seat: Seat, tags: string[] | undefined): Promise<{ row: string; successor: string }> {
+    const row = h.queue.listOpenObligations(seat.session, 10).find((r) => r.state === "pending");
+    expect(row, `${seat.session} holds a pending row to take`).toBeDefined();
+    h.queue.claim({ qitemId: row!.qitemId, destinationSession: seat.session });
+    h.queue.update({ qitemId: row!.qitemId, actorSession: seat.session, state: "blocked", blockedOn: "external:suite-flock-teto-s636", wakeAfterSeconds: 1800, transitionNote: "parked on its ceiling" } as never);
+    const successor = (await h.queue.handoff({ qitemId: row!.qitemId, fromSession: seat.session, toSession: MODEL, nudge: false, ...(tags ? { tags } : {}) })).created.qitemId;
+    return { row: row!.qitemId, successor };
+  }
+
+  /** The pool's seats the waiting row says refused it (none: the reader leaves refusedBy out). */
+  const refusersOf = (qitemId: string): string[] => {
+    const row = h.state().pending.find((r) => r.qitemId === qitemId);
+    expect(row, `${qitemId} waits for a seat`).toBeDefined();
+    return row!.refusedBy ?? [];
+  };
+
+  const closeAll = (seat: Seat, ids: string[]) => {
+    for (const id of ids) h.queue.update({ qitemId: id, actorSession: seat.session, state: "done", closureReason: "no-follow-on", transitionNote: "done" } as never);
+  };
+
+  it("s636: the row the parked seat claimed, parked on its ceiling and gave back tagged goes to the other free seat, never back to it", async () => {
+    h.register({ ...BASE, max: 2, dispatch_to_parked: { max_open_rows: 3 } });
+    const s636 = h.poolSeat("dev.impl-s636", "idle");
+    const s642 = h.poolSeat("dev.impl-s642", "working");
+    const parks = await twoParks(h, s636);
+    const r = await h.row(MODEL);
+    await h.tickAt(61);
+    expect(to(h, s636).map((n) => n["qitemId"])).toEqual([r]);
+    expect(to(h, s636)[0]).toMatchObject({ mode: "parked" });
+    const { successor } = await claimParkAndGiveBack(s636, GIVE_BACK);
+    // 3 minutes on, as at 06:36:35Z: the seat is free (its parks closed) and so is another one.
+    closeAll(s636, parks);
+    h.setMode(s642, "idle");
+    h.nowMs = T0 + 240_000;
+    expect(refusersOf(successor)).toEqual([s636.session]);
+    await h.tickAt(240);
+    expect(to(h, s636)).toHaveLength(1);
+    expect(to(h, s642).map((n) => n["qitemId"])).toEqual([successor]);
+  });
+
+  it("a parked seat that gave it back so is out of the parked receivers (its parked refusal) while it keeps the same parks, at max", async () => {
+    h.register({ ...BASE, max: 1, dispatch_to_parked: { max_open_rows: 3 } });
+    const s636 = h.poolSeat("dev.impl-s636", "idle");
+    await twoParks(h, s636);
+    await h.row(MODEL);
+    await h.tickAt(61);
+    const { successor } = await claimParkAndGiveBack(s636, GIVE_BACK);
+    h.nowMs = T0 + 100_000;
+    expect(h.state().slots[0]!.parkedRefusal).toBeDefined();
+    await h.tickAt(122);
+    expect(to(h, s636)).toHaveLength(1);
+    expect(h.get(successor)).toMatchObject({ destinationSession: MODEL, state: "pending" });
+  });
+
+  it("with the seat that gave it back the only one and no room to add one (max 1), the row goes back to it once it is free, as before", async () => {
+    h.register({ ...BASE, max: 1, dispatch_to_parked: { max_open_rows: 3 } });
+    const s636 = h.poolSeat("dev.impl-s636", "idle");
+    const parks = await twoParks(h, s636);
+    await h.row(MODEL);
+    await h.tickAt(61);
+    const { successor } = await claimParkAndGiveBack(s636, GIVE_BACK);
+    closeAll(s636, parks);
+    await h.tickAt(240);
+    expect(to(h, s636).map((n) => n["qitemId"]).at(-1)).toBe(successor);
+    expect(to(h, s636).at(-1)).toMatchObject({ mode: "free" });
+  });
+
+  it("a free seat that claimed the row and gave it back tagged: the row goes to the other free seat", async () => {
+    h.register({ ...BASE, max: 2, dispatch_to_parked: { max_open_rows: 3 } });
+    const s1 = h.poolSeat("dev.impl-s1", "idle");
+    const s2 = h.poolSeat("dev.impl-s2", "working");
+    const r = await h.row(MODEL);
+    await h.tickAt(61);
+    expect(to(h, s1).map((n) => n["qitemId"])).toEqual([r]);
+    const { successor } = await claimParkAndGiveBack(s1, GIVE_BACK);
+    h.setMode(s2, "idle");
+    await h.tickAt(122);
+    expect(to(h, s1)).toHaveLength(1);
+    expect(to(h, s2).map((n) => n["qitemId"])).toEqual([successor]);
+  });
+
+  it("handed back to the model after the claim WITHOUT the tag is no refusal: the seat receives the row again", async () => {
+    h.register({ ...BASE, max: 2, dispatch_to_parked: { max_open_rows: 3 } });
+    const s1 = h.poolSeat("dev.impl-s1", "idle");
+    h.poolSeat("dev.impl-s2", "idle");
+    await h.row(MODEL);
+    await h.tickAt(61);
+    const { successor } = await claimParkAndGiveBack(s1, ["tarefa-nova", "pool-devolvida"]);
+    expect(refusersOf(successor)).toEqual([]);
+    await h.tickAt(122);
+    expect(to(h, s1).map((n) => n["qitemId"]).at(-1)).toBe(successor);
+  });
+
+  it("the tag only inherited, on a delivery to the lead and on a routing to another seat after the claim, is no refusal of either seat", async () => {
+    h.register({ ...BASE, max: 2, dispatch_to_parked: { max_open_rows: 3 } });
+    const s1 = h.poolSeat("dev.impl-s1", "idle");
+    const s2 = h.poolSeat("dev.impl-s2", "working");
+    // A row that already carries the tag (a give-back before), moved to s1.
+    const r = await h.row(MODEL, GIVE_BACK);
+    await h.tickAt(61);
+    expect(to(h, s1).map((n) => n["qitemId"])).toEqual([r]);
+    h.queue.claim({ qitemId: r, destinationSession: s1.session });
+    // s1 routes it to s2, the live owner of the tarefa (s620 -> s572), the tags inherited...
+    const routed = (await h.queue.handoff({ qitemId: r, fromSession: s1.session, toSession: s2.session, nudge: false })).created.qitemId;
+    expect(h.get(routed).tags).toEqual(GIVE_BACK);
+    h.queue.claim({ qitemId: routed, destinationSession: s2.session });
+    // ...s2 delivers to the lead (s629, s642, s572, s792), inherited again, and the lead sends the next step to the model.
+    const delivered = (await h.queue.handoff({ qitemId: routed, fromSession: s2.session, toSession: LEAD, nudge: false })).created.qitemId;
+    expect(h.get(delivered).tags).toEqual(GIVE_BACK);
+    const next = (await h.queue.handoff({ qitemId: delivered, fromSession: LEAD, toSession: MODEL, nudge: false })).created.qitemId;
+    h.setMode(s2, "idle");
+    expect(refusersOf(next)).toEqual([]);
+    await h.tickAt(122);
+    expect(to(h, s1).map((n) => n["qitemId"]).at(-1)).toBe(next);
+  });
+
+  it("dispatch_to_parked.give_back_tags: [] turns it off: the tagged give-back after the claim counts as before (no refusal)", async () => {
+    h.register({ ...BASE, max: 2, dispatch_to_parked: { max_open_rows: 3, give_back_tags: [] } });
+    const s1 = h.poolSeat("dev.impl-s1", "idle");
+    h.poolSeat("dev.impl-s2", "idle");
+    await h.row(MODEL);
+    await h.tickAt(61);
+    const { successor } = await claimParkAndGiveBack(s1, GIVE_BACK);
+    expect(refusersOf(successor)).toEqual([]);
+  });
+
+  it("dispatch_to_parked.give_back_tags: absent reads as [contexto-do-slot] (no property); a list of tags; anything else is refused", () => {
+    const parse = (extra: Record<string, unknown>) => parseSeatPoolSpec({ ...BASE, max: 2, dispatch_to_parked: { ...extra } });
+    const absent = parse({}) as { spec: SeatPoolSpec };
+    expect(absent.spec.dispatchToParked).not.toHaveProperty("giveBackTags");
+    expect(seatPoolGiveBackTags(absent.spec)).toEqual(["contexto-do-slot"]);
+    expect(seatPoolGiveBackTags((parseSeatPoolSpec({ ...BASE, max: 2 }) as { spec: SeatPoolSpec }).spec)).toEqual([]);
+    expect(parse({ give_back_tags: [] })).toMatchObject({ spec: { dispatchToParked: { giveBackTags: [] } } });
+    expect(parse({ give_back_tags: ["a", "b"] })).toMatchObject({ spec: { dispatchToParked: { giveBackTags: ["a", "b"] } } });
+    for (const bad of ["contexto-do-slot", [""], ["com espaço"], [1], null]) {
+      expect(parse({ give_back_tags: bad })).toMatchObject({ problem: { field: "dispatch_to_parked.give_back_tags" } });
+    }
   });
 });

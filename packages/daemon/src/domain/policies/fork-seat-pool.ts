@@ -129,10 +129,18 @@ export interface SeatPoolDispatchToParked {
   busyOrphanMaxAgeSeconds?: number;
   /** `refused_cooldown_s` (absent: no such property, read as DISPATCH_TO_PARKED_REFUSED_COOLDOWN_DEFAULT, 1800; 0 turns
    *  it off): a seat that gave a row the pool moved to it as parked straight back to the model, without taking it (no
-   *  move to in-progress), is out of the parked receivers for this long, or until its open rows are no longer the ones
+   *  move to in-progress) or after taking it with one of `give_back_tags` on the row it handed back (T-028041), is out
+   *  of the parked receivers for this long, or until its open rows are no longer the ones
    *  it held when the row was moved; and no row it gave back that way (nor a successor of one) is moved to it again
    *  while it is parked. Once the seat is free (no open row) it takes any row, that one included. */
   refusedCooldownSeconds?: number;
+  /** `give_back_tags` (T-028041; absent: no such property, read as DISPATCH_TO_PARKED_GIVE_BACK_TAGS_DEFAULT; `[]` turns
+   *  it off): a seat that took a row the pool moved to it (a move to in-progress: the claim) and then handed it back to
+   *  the model on a row carrying one of these tags refused it, as a seat that hands it back untaken does
+   *  (seatPoolGiveBackTags). Without one of them, a row handed back after the claim is the seat's own follow-up, no
+   *  refusal. A seat that parks every row it takes (claim, then park) would otherwise never refuse one, and the planner
+   *  moved the row it gave back for its context straight back to it. */
+  giveBackTags?: string[];
 }
 
 const SPEC_KEYS = new Set([
@@ -232,7 +240,16 @@ export const DISPATCH_TO_PARKED_REFUSED_COOLDOWN_DEFAULT = 1800;
 export function seatPoolRefusedCooldown(spec: Pick<SeatPoolSpec, "dispatchToParked">): number {
   return spec.dispatchToParked ? spec.dispatchToParked.refusedCooldownSeconds ?? DISPATCH_TO_PARKED_REFUSED_COOLDOWN_DEFAULT : 0;
 }
-const DISPATCH_TO_PARKED_LISTS = ["refuse_gates", "busy_processes"] as const;
+/** `give_back_tags` absent: the tag the seats of the Billverso pool put on a row they hand back to the model for their
+ *  context (T-028041, T-023555). */
+export const DISPATCH_TO_PARKED_GIVE_BACK_TAGS_DEFAULT: readonly string[] = ["contexto-do-slot"];
+
+/** The tags that make a row handed back to the model after the claim a refusal of the seat (`give_back_tags`); none
+ *  without dispatch_to_parked (the refusal memory is off then, seatPoolRefusedCooldown). */
+export function seatPoolGiveBackTags(spec: Pick<SeatPoolSpec, "dispatchToParked">): string[] {
+  return spec.dispatchToParked ? [...(spec.dispatchToParked.giveBackTags ?? DISPATCH_TO_PARKED_GIVE_BACK_TAGS_DEFAULT)] : [];
+}
+const DISPATCH_TO_PARKED_LISTS = ["refuse_gates", "busy_processes", "give_back_tags"] as const;
 /** `busy_orphan_max_age_s`: read only with `busy_processes` (it means nothing without it). */
 const BUSY_ORPHAN_MAX_AGE = { key: "busy_orphan_max_age_s", min: 60, max: 172_800, fallback: SEAT_POOL_BUSY_ORPHAN_MAX_AGE_S } as const;
 const DISPATCH_TO_PARKED_KEYS = new Set([
@@ -329,6 +346,7 @@ function dispatchToParked(value: unknown): SeatPoolDispatchToParked | SpecProble
       : {}),
     ...(maxOpenRows !== undefined ? { maxOpenRows: maxOpenRows as number } : {}),
     ...(refusedCooldown !== undefined ? { refusedCooldownSeconds: refusedCooldown as number } : {}),
+    ...(lists.give_back_tags ? { giveBackTags: lists.give_back_tags } : {}),
   };
 }
 
