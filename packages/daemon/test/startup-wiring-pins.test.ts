@@ -31,6 +31,8 @@ import { readSeatPoolHold, type SeatPoolExecutor, type SeatPoolExecutorDeps } fr
 import { QueueRepositoryError } from "../src/domain/queue-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { SeatIdentityStore } from "../src/domain/seat-identity-store.js";
+// Fork (T-018881): the fork's pool, which the engine runs under its own id beside the upstream's `seat-pool`.
+import { FORK_SEAT_POOL_POLICY_NAME } from "../src/domain/policies/fork-seat-pool.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { PodRepository } from "../src/domain/pod-repository.js";
 import { SeatPoolSlotsRepository } from "../src/domain/seat-pool-slots.js";
@@ -528,6 +530,16 @@ describe("the seat-pool comeback's composition (#3395)", () => {
     } finally {
       select.mockRestore(); launch.mockRestore();
     }
+  });
+});
+
+describe("fork (T-018881): the fork's pool runs as `fork-seat-pool` beside the upstream's `seat-pool`", () => {
+  it("the watchdog engine resolves `fork-seat-pool` to the fork's pool and `seat-pool` to the upstream's, never the same policy", () => {
+    const engine = deps.watchdogPolicyEngine!;
+    expect(engine.resolvePolicy(FORK_SEAT_POOL_POLICY_NAME)?.name).toBe("fork-seat-pool");
+    // the upstream's pool is armed (#3395, the test above): `seat-pool` is its composed policy, not the fork's
+    expect(engine.resolvePolicy("seat-pool")).toBe(composed.seatPoolPolicy[0]);
+    expect(engine.resolvePolicy(FORK_SEAT_POOL_POLICY_NAME)).not.toBe(composed.seatPoolPolicy[0]);
   });
 });
 

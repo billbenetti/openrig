@@ -118,6 +118,14 @@ export interface WaitingReads {
   statements?: WaitingStatements;
   /** lastMeaningfulTransitionMany over the listing's rows and their qitem blockers; an id it lacks is read alone. */
   meaningful?: ReadonlyMap<string, { id: number; at: string } | null>;
+  /** A destination's escalation owner (resolveEscalationOwner's owner, null when it throws), read once per destination
+   *  for the whole listing: it reads the topology only, which a synchronous listing can't see change (T-009903). */
+  escalationOwner?: (destination: string) => string | null;
+}
+
+/** resolveEscalationOwner's owner for a waiting view; a schema without the routing tables has none. */
+export function escalationOwnerOf(db: Database.Database, destination: string, acceptsDestination?: (destination: string) => boolean): string | null {
+  try { return resolveEscalationOwner(db, destination, acceptsDestination).owner; } catch { return null; /* bootstrap schema has no routing evidence */ }
 }
 
 /** One row's last meaningful transition: from the listing's batch when it read this id, else read alone. */
@@ -187,8 +195,9 @@ export function readWaitingView(db: Database.Database, id: string, readActivity?
     "SELECT destination_session, state FROM queue_items WHERE qitem_id = ?",
   ).get(row.blocked_on) as { destination_session: string; state: string } | undefined : undefined;
   let recoveryOwner: string | null = null;
-  try { recoveryOwner = hasConsumedEscalationHop(db, id)
-    ? null : resolveEscalationOwner(db, row.destination_session, acceptsDestination).owner; } catch { /* bootstrap schema has no routing evidence */ }
+  try { recoveryOwner = hasConsumedEscalationHop(db, id) ? null
+    : reads?.escalationOwner ? reads.escalationOwner(row.destination_session) : escalationOwnerOf(db, row.destination_session, acceptsDestination); }
+  catch { /* bootstrap schema has no routing evidence */ }
   const subject = row.blocked_on ? blocker?.destination_session ?? row.blocked_on : row.destination_session;
   let observed: ReturnType<WaitingActivityReader> = null;
   try { observed = readActivity?.(subject) ?? null; } catch { /* unavailable remains unknown */ }

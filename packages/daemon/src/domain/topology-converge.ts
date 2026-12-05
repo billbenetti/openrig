@@ -139,7 +139,7 @@ export async function convergeOp(
   rigId: string,
   op: TopologyOp,
   rigRoot: string,
-  opts?: { cwdOverride?: string; launchAdditionsFrom?: SeatSkillPaths; recordCreated?: RecordCreated; onSessionRegistered?: (sessionId: string) => void },
+  opts?: { cwdOverride?: string; launchAdditionsFrom?: SeatSkillPaths; recordCreated?: RecordCreated; onSessionRegistered?: (sessionId: string) => void; launch?: boolean },
 ): Promise<ConvergeResult> {
   switch (op.kind) {
     case "add_member": {
@@ -149,6 +149,7 @@ export async function convergeOp(
         edges: op.edges,
         recordCreated: opts?.recordCreated,
         ...(opts?.onSessionRegistered ? { onSessionRegistered: opts.onSessionRegistered } : {}),
+        launch: opts?.launch,
       });
       return { kind: "add_member", supported: true, outcome };
     }

@@ -223,6 +223,23 @@ it("enrolls with the account page's code, connects a seat by name through it, an
   for (const p of posts) expect(p.timeoutMs).toBeGreaterThanOrEqual(45_000);
 });
 
+it("an env bearer rotated away (T-007930): connect and disconnect retry once with the operator bearer file and go through", async () => {
+  vi.stubEnv("OPENRIG_PORT", "19731"); // the daemon of this home (its state file) is the configured one: the retry goes to it
+  app = routesWith("op-secret");
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  writeFileSync(join(home, "bearer"), "op-secret\n", { mode: 0o600 });
+  vi.stubEnv("OPENRIG_AUTH_BEARER_FILE", join(home, "bearer"));
+  vi.stubEnv("OPENRIG_AUTH_BEARER_TOKEN", "rotated-away");
+  await cli({ "/tok": "tok-abc" }).parseAsync(["node", "rig", "network", "connect", "dev-impl@lab", "--hub", "https://hub.example/mcp", "--as", "alex@team", "--token-file", "/tok"]);
+  expect(process.exitCode).toBeUndefined();
+  expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/^Connected netb-/);
+  await cli().parseAsync(["node", "rig", "network", "disconnect", "dev-impl@lab"]);
+  expect(process.exitCode).toBeUndefined();
+  expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/^Disconnected netb-/);
+  expect([...out.mock.calls, ...err.mock.calls].flat().join("\n")).not.toMatch(/op-secret|rotated-away/);
+});
+
 it("sends the operator bearer on its writes, so a daemon with one configured takes them", async () => {
   app = routesWith("op-secret");
   const out = vi.spyOn(console, "log").mockImplementation(() => {});
@@ -369,6 +386,41 @@ it("sends a request through the calling seat when only the peer is named, and th
   expect(posts.at(-1)?.url).toBe("/api/network/bindings/netb-fixture/requests");
   expect(JSON.parse(String(out.mock.calls.at(-1)?.[0]))).toMatchObject({ ref: "netb-fixture", peer: "lead@team", requestId: "req-2" });
   expect(process.exitCode).toBeUndefined();
+});
+
+// T-027576: `rig network request` (the upstream's verb) is an operator write like enroll, connect and disconnect, so it
+// gets the same one retry from the operator bearer file after a rotation (T-007930), and only that one.
+it("an env bearer rotated away: request retries once with the operator bearer file and goes through; without the file it stops at the 401", async () => {
+  vi.stubEnv("OPENRIG_PORT", "19731"); // the daemon of this home (its state file) is the configured one: the retry goes to it
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  const seen: Array<string | undefined> = [];
+  app = new Hono();
+  app.post("/api/network/bindings/:id/requests", async (c) => {
+    seen.push(c.req.header("Authorization"));
+    if (c.req.header("Authorization") !== "Bearer op-secret") return c.json({ error: "unauthorized", message: "bearer token does not match" }, 401);
+    return c.json({ ref: c.req.param("id"), ...(await c.req.json()), state: "sent", message: "Sent." }, 201);
+  });
+  const ask = join(home, "ask.md");
+  writeFileSync(ask, "Summarize the open review.");
+  vi.stubEnv("OPENRIG_AUTH_BEARER_TOKEN", "rotated-away");
+  const args = ["node", "rig", "network", "request", "netb-fixture", "lead@team", "--id", "req-1", "--body-file", ask];
+
+  // control: no current bearer in the file's place, so the one 401 is the answer
+  vi.stubEnv("OPENRIG_AUTH_BEARER_FILE", join(home, "missing"));
+  await cli().parseAsync(args);
+  expect(process.exitCode).toBe(1);
+  expect(seen).toEqual(["Bearer rotated-away"]);
+
+  process.exitCode = undefined;
+  seen.length = 0;
+  writeFileSync(join(home, "bearer"), "op-secret\n", { mode: 0o600 });
+  vi.stubEnv("OPENRIG_AUTH_BEARER_FILE", join(home, "bearer"));
+  await cli().parseAsync(args);
+  expect(process.exitCode).toBeUndefined();
+  expect(seen).toEqual(["Bearer rotated-away", "Bearer op-secret"]);
+  expect(String(out.mock.calls.at(-1)?.[0])).toBe("Sent.");
+  expect([...out.mock.calls, ...err.mock.calls].flat().join("\n")).not.toMatch(/op-secret|rotated-away/);
 });
 
 it("shows the binding or seat as optional in each verb's usage", () => {

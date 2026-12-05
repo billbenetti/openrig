@@ -19,8 +19,9 @@ function seed() {
       ('qitem-a', '1', '1', 'a@demo@origin', 'b@other@elsewhere', 'in-progress', 'body', '["mission:demo","slice:one"]',
        '["answer"]', 'reply@demo@origin', 'inherited', 'qitem-outside@elsewhere', 'generation-a');
     INSERT INTO queue_transitions_archive (transition_id, qitem_id, ts, state, actor_session, transition_note, archived_at,
-      identity_provenance, identity_principal, owner_notification_kind, owner_notification_level)
-      VALUES (3, 'qitem-a', '1', 'blocked', 'a@demo@origin', 'archived note', 'archive time', 'transport:v1', 'old principal', 'ask', 'urgent');
+      identity_provenance, identity_principal, owner_notification_kind, owner_notification_level, blocked_on)
+      VALUES (3, 'qitem-a', '1', 'blocked', 'a@demo@origin', 'archived note', 'archive time', 'transport:v1', 'old principal', 'ask', 'urgent',
+        'external:gate-a');
     INSERT INTO queue_transitions (transition_id, qitem_id, ts, state, actor_session, transition_note,
       identity_provenance, identity_principal, owner_notification_kind, owner_notification_level)
       VALUES (5, 'qitem-a', '1', 'in-progress', 'a@demo@origin', 'live note', 'principal:v1', 'current principal', 'update', 'routine');
@@ -52,9 +53,9 @@ it("preserves source history and verbatim routes without copying outside work or
   expect(result.rows).toEqual([expect.objectContaining({ qitemId: "qitem-a", state: "in-progress", humanAnswers: '["answer"]',
     body: "body", returnRoute: "reply@demo@origin", handedOffTo: "qitem-outside@elsewhere", claimedByGenerationUuid: "generation-a",
     transitions: [expect.objectContaining({ transitionId: 3, archivedAt: "archive time", transitionNote: "archived note",
-      identityProvenance: "transport:v1", identityPrincipal: "old principal", ownerNotificationKind: "ask", ownerNotificationLevel: "urgent" }),
+      identityProvenance: "transport:v1", identityPrincipal: "old principal", ownerNotificationKind: "ask", ownerNotificationLevel: "urgent", blockedOn: "external:gate-a" }),
     expect.objectContaining({ transitionId: 5, archivedAt: null, transitionNote: "live note", identityProvenance: "principal:v1",
-      identityPrincipal: "current principal", ownerNotificationKind: "update", ownerNotificationLevel: "routine" })],
+      identityPrincipal: "current principal", ownerNotificationKind: "update", ownerNotificationLevel: "routine", blockedOn: null })],
     wakeEvidence: [expect.objectContaining({ transitionId: 3, wakeRef: "timer-a" })],
     missionControlActions: [expect.objectContaining({ actionId: "action-a", reason: "audit reason", identityProvenance: "transport:v1" })] })]);
   expect(Object.keys(result).sort()).toEqual(["createdAt", "erasedIds", "erasedRigs", "format", "origin", "rows", "scope", "transferId"]);
@@ -149,5 +150,7 @@ it("retains the scrub marker but never re-exports content written after a scrub"
   db.exec("UPDATE queue_items SET content_erased_at = 'scrub time' WHERE qitem_id = 'qitem-a'");
   const { archive } = buildQueueTransfer(db, { kind: "qitems", names: ["qitem-a"] });
   expect(JSON.parse(archive).rows[0]).toMatchObject({ contentErasedAt: "scrub time", body: "", humanAnswers: null });
-  for (const text of ["archived note", "live note", "old principal", "current principal", "audit reason"]) expect(archive).not.toContain(text);
+  for (const text of ["archived note", "live note", "old principal", "current principal", "audit reason", "external:gate-a"]) {
+    expect(archive).not.toContain(text);
+  }
 });
