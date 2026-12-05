@@ -150,5 +150,7 @@ it("retains the scrub marker but never re-exports content written after a scrub"
   db.exec("UPDATE queue_items SET content_erased_at = 'scrub time' WHERE qitem_id = 'qitem-a'");
   const { archive } = buildQueueTransfer(db, { kind: "qitems", names: ["qitem-a"] });
   expect(JSON.parse(archive).rows[0]).toMatchObject({ contentErasedAt: "scrub time", body: "", humanAnswers: null });
-  for (const text of ["archived note", "live note", "old principal", "current principal", "audit reason"]) expect(archive).not.toContain(text);
+  for (const text of ["archived note", "live note", "old principal", "current principal", "audit reason", "external:gate-a"]) {
+    expect(archive).not.toContain(text);
+  }
 });
