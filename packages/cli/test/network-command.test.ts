@@ -388,6 +388,41 @@ it("sends a request through the calling seat when only the peer is named, and th
   expect(process.exitCode).toBeUndefined();
 });
 
+// T-027576: `rig network request` (the upstream's verb) is an operator write like enroll, connect and disconnect, so it
+// gets the same one retry from the operator bearer file after a rotation (T-007930), and only that one.
+it("an env bearer rotated away: request retries once with the operator bearer file and goes through; without the file it stops at the 401", async () => {
+  vi.stubEnv("OPENRIG_PORT", "19731"); // the daemon of this home (its state file) is the configured one: the retry goes to it
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  const seen: Array<string | undefined> = [];
+  app = new Hono();
+  app.post("/api/network/bindings/:id/requests", async (c) => {
+    seen.push(c.req.header("Authorization"));
+    if (c.req.header("Authorization") !== "Bearer op-secret") return c.json({ error: "unauthorized", message: "bearer token does not match" }, 401);
+    return c.json({ ref: c.req.param("id"), ...(await c.req.json()), state: "sent", message: "Sent." }, 201);
+  });
+  const ask = join(home, "ask.md");
+  writeFileSync(ask, "Summarize the open review.");
+  vi.stubEnv("OPENRIG_AUTH_BEARER_TOKEN", "rotated-away");
+  const args = ["node", "rig", "network", "request", "netb-fixture", "lead@team", "--id", "req-1", "--body-file", ask];
+
+  // control: no current bearer in the file's place, so the one 401 is the answer
+  vi.stubEnv("OPENRIG_AUTH_BEARER_FILE", join(home, "missing"));
+  await cli().parseAsync(args);
+  expect(process.exitCode).toBe(1);
+  expect(seen).toEqual(["Bearer rotated-away"]);
+
+  process.exitCode = undefined;
+  seen.length = 0;
+  writeFileSync(join(home, "bearer"), "op-secret\n", { mode: 0o600 });
+  vi.stubEnv("OPENRIG_AUTH_BEARER_FILE", join(home, "bearer"));
+  await cli().parseAsync(args);
+  expect(process.exitCode).toBeUndefined();
+  expect(seen).toEqual(["Bearer rotated-away", "Bearer op-secret"]);
+  expect(String(out.mock.calls.at(-1)?.[0])).toBe("Sent.");
+  expect([...out.mock.calls, ...err.mock.calls].flat().join("\n")).not.toMatch(/op-secret|rotated-away/);
+});
+
 it("shows the binding or seat as optional in each verb's usage", () => {
   const network = networkCommand();
   const usage = (name: string) => network.commands.find((c) => c.name() === name)!.helpInformation().split("\n")[0];

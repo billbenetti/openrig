@@ -1,6 +1,6 @@
 import { Command } from "commander";
 import { lstatSync, readFileSync } from "node:fs";
-import { DaemonClient, operatorAuthHeaders, withOperatorBearerRetry } from "../client.js";
+import { DaemonClient, withOperatorBearerRetry } from "../client.js";
 import { getDaemonStatus, getDaemonUrl, daemonStatusGuard, type LifecycleDeps } from "../daemon-lifecycle.js";
 import { resolveSenderSession } from "../sender-identity.js";
 import { realDeps } from "./daemon.js";
@@ -327,11 +327,14 @@ With --requester-of, the optional positional argument names the binding only.`)
         process.exitCode = 1;
         return;
       }
-      const daemon = await client();
-      if (!daemon) return;
-      const res = await daemon.post<Record<string, unknown>>(`/api/network/bindings/${encodeURIComponent(ref)}/requests`,
+      // An operator write like enroll, connect and disconnect: the same one retry from the bearer file (T-007930).
+      const w = await writer();
+      if (!w) return;
+      const { daemon, url } = w;
+      const res = await withOperatorBearerRetry(url, undefined, (headers) => daemon.post<Record<string, unknown>>(
+        `/api/network/bindings/${encodeURIComponent(ref)}/requests`,
         { ...(requesterRoute ? { requesterOf: opts.requesterOf } : { peer }), requestId: opts.id, body, summary: opts.summary },
-        { headers: operatorAuthHeaders(), timeoutMs: ACCOUNT_WRITE_TIMEOUT_MS });
+        { headers, timeoutMs: ACCOUNT_WRITE_TIMEOUT_MS }), { fallback: "terminal" });
       finish(res.status, res.data, opts.json, (d) => String(d.message ?? ""));
       // Refused by the hub: the request is recorded and closed failed, which isn't success.
       if (res.status < 400 && (res.data as { state?: unknown } | null)?.state === "refused") process.exitCode = 1;
