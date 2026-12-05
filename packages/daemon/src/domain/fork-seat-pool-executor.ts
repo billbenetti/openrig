@@ -35,6 +35,7 @@ import {
   type SeatPoolContextReading,
   seatPoolReceives,
   seatPoolRefusedCooldown,
+  seatPoolGiveBackTags,
   seatPoolPriorityAging,
   seatPoolDrainEpisode,
   seatPoolLongGateOf,
@@ -407,13 +408,30 @@ function seatPoolMoveReason(jobId: string, from: string, to: string, parkedOn: s
   return `seat pool ${jobId}: ${from} had not taken it; ${to} ${parkedOn !== null ? `was parked on ${parkedOn} (2nd row)` : "was free"}`;
 }
 
-/** What a refusal is read against: the pool's job, the addresses of its model (where a refused row goes back) and the
- *  addresses of a seat (its own handoffs and reroutes). */
+/** What a refusal is read against: the pool's job, the addresses of its model (where a refused row goes back), the
+ *  addresses of a seat (its own handoffs and reroutes) and the tags that make a row handed back after the claim a
+ *  refusal (`give_back_tags`, T-028041; empty: none does). */
 interface SeatPoolRefusalContext {
   db: Database.Database;
   jobId: string;
   modelAddresses: ReadonlySet<string>;
   addressesOf(seat: string): readonly string[];
+  giveBackTags: ReadonlySet<string>;
+}
+
+/** Whether the row a handoff of `qitemId` created (its successor: handed_off_from) carries one of the give-back tags. */
+function givenBackTagged(ctx: SeatPoolRefusalContext, qitemId: string): boolean {
+  if (ctx.giveBackTags.size === 0) return false;
+  const rows = ctx.db.prepare("SELECT tags FROM queue_items WHERE handed_off_from = ?").all(qitemId) as Array<{ tags: string | null }>;
+  return rows.some((row) => {
+    let tags: unknown;
+    try {
+      tags = row.tags ? JSON.parse(row.tags) : [];
+    } catch {
+      return false;
+    }
+    return Array.isArray(tags) && tags.some((tag) => typeof tag === "string" && ctx.giveBackTags.has(tag));
+  });
 }
 
 const FALLBACK_NOTE = /^fallback-routed: (\S+) → (\S+) \((.*)\)$/s;
@@ -421,7 +439,8 @@ const PARKED_MOVE_REASON = /^seat pool (\S+): .+ was parked on .+ \(2nd row\)$/s
 const FREE_MOVE_REASON = /^seat pool (\S+): .+ had not taken it; .+ was free$/s;
 
 /** One of the pool's moves of a row to a seat, free or parked, read from the queue, and how it ended: `refusedAt` when
- *  the seat gave the row straight back to the model (seatPoolMovesOf), else null. */
+ *  the seat gave the row back to the model as a refusal (untaken, or taken and handed back with a give-back tag:
+ *  seatPoolMovesOf), else null. */
 interface SeatPoolRowMove {
   seat: string;
   parked: boolean;
@@ -439,7 +458,12 @@ interface SeatPoolRowMove {
  * that move and before the next one, with no move to in-progress in between (a claim, or an update by the seat;
  * claimed_at can't say it: an unclaim clears it), the row went back TO THE MODEL: a handoff the seat made whose target is
  * one of the model's addresses, or a reroute of the queue's fallback from the seat to the model that is not the pool's
- * own (a drain or a reap). The reroute records no caller (routeToFallback writes FALLBACK_ACTOR, and the note's "from" is
+ * own (a drain or a reap). After a move to in-progress (the seat took it) only a handoff the seat made to the model on a
+ * row carrying one of the give-back tags is a refusal (T-028041: the seat claims every row before it parks it, and gives
+ * the row back with the tag contexto-do-slot when its context is the reason; s636 gave one back at 06:33:30Z of 28/11
+ * and the planner moved it to s636 again at 06:36:35Z); without one, it is the seat's own follow-up, and a reroute after
+ * the claim is no refusal either. A tag only inherited on a handoff to anyone but the model (a delivery, a routing) is
+ * no refusal: the target decides first. The reroute records no caller (routeToFallback writes FALLBACK_ACTOR, and the note's "from" is
  * the row's destination), so a reroute to the model of a row the seat held, by the seat or by anyone else (a lead, a
  * coord, a routine), counts as the seat giving it back (SH-D): either way the row was the seat's and it did not take it.
  * A row the seat handed on to another seat, or rerouted to anyone but the model, is routing, no refusal (T-008296 B2,
@@ -451,8 +475,8 @@ function seatPoolMovesOf(ctx: SeatPoolRefusalContext, qitemId: string): SeatPool
     `SELECT transition_id, ts, state, actor_session, closure_target, transition_note FROM ${table} WHERE qitem_id = ? ORDER BY transition_id`,
   ).all(qitemId) as Array<{ transition_id: number; ts: string; state: string; actor_session: string; closure_target: string | null; transition_note: string | null }>;
   const moves: SeatPoolRowMove[] = [];
-  // The pool's move still open (not taken, not given back, not routed on), and that seat's addresses.
-  let open: { move: SeatPoolRowMove; seat: ReadonlySet<string> } | null = null;
+  // The pool's move still open (not given back, not routed on), that seat's addresses and whether it took the row.
+  let open: { move: SeatPoolRowMove; seat: ReadonlySet<string>; taken: boolean } | null = null;
   for (const t of transitions) {
     const note = t.actor_session === FALLBACK_ACTOR ? FALLBACK_NOTE.exec(t.transition_note ?? "") : null;
     if (note) {
@@ -463,20 +487,22 @@ function seatPoolMovesOf(ctx: SeatPoolRefusalContext, qitemId: string): SeatPool
         if ((!parked && !FREE_MOVE_REASON.test(reason)) || seat.size === 0) { open = null; continue; }
         const move: SeatPoolRowMove = { seat: to, parked, refusedAt: null };
         moves.push(move);
-        open = { move, seat };
+        open = { move, seat, taken: false };
         continue;
       }
       if (open && open.seat.has(from)) {
         const pools = reason.startsWith(FORK_SEAT_POOL_DRAIN_REASON) || reason.startsWith(FORK_SEAT_POOL_REAP_REASON);
-        if (!pools && ctx.modelAddresses.has(to)) open.move.refusedAt = t.ts;
+        if (!open.taken && !pools && ctx.modelAddresses.has(to)) open.move.refusedAt = t.ts;
         open = null;
       }
       continue;
     }
     if (!open) continue;
-    if (t.state === "in-progress") { open = null; continue; }
+    if (t.state === "in-progress") { open.taken = true; continue; }
     if (t.state === "handed-off" && open.seat.has(t.actor_session)) {
-      if (t.closure_target !== null && ctx.modelAddresses.has(t.closure_target)) open.move.refusedAt = t.ts;
+      if (t.closure_target !== null && ctx.modelAddresses.has(t.closure_target) && (!open.taken || givenBackTagged(ctx, qitemId))) {
+        open.move.refusedAt = t.ts;
+      }
       open = null;
     }
   }
@@ -740,7 +766,7 @@ export function readForkSeatPoolState(deps: ForkSeatPoolStateReaderDeps, job: { 
   const poolMoves = refusedCooldown > 0 ? readPoolMoves(db, job.jobId, nowMs) : [];
   const seatAddresses = new Map<string, string[]>();
   const refusalCtx: SeatPoolRefusalContext = {
-    db, jobId: job.jobId, modelAddresses: new Set(deps.sessionAddresses(model.sessionName)),
+    db, jobId: job.jobId, modelAddresses: new Set(deps.sessionAddresses(model.sessionName)), giveBackTags: new Set(seatPoolGiveBackTags(job.spec)),
     addressesOf: (seat) => {
       if (!seatAddresses.has(seat)) seatAddresses.set(seat, deps.sessionAddresses(seat));
       return seatAddresses.get(seat)!;
