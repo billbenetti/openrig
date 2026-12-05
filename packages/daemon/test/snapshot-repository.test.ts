@@ -3,6 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type Database from "better-sqlite3";
+import BetterSqlite3 from "better-sqlite3";
+import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
 import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { coreSchema } from "../src/db/migrations/001_core_schema.js";
@@ -703,6 +705,46 @@ describe("SnapshotRepository.pruneAutoRehydrate: the newest resume-usable copy",
       expect(repo.pruneAutoRehydrate("rig-r", { keep: 1 })).toBe(1);
       expect(repo.getSnapshot("usable-old")).toBeNull();
       expect(repo.getSnapshot("usable-new")).not.toBeNull();
+    } finally { db.close(); }
+  });
+});
+
+// T-027576 (the rebase on v0.7.28): the fork's auto-rehydrate retention never deletes the snapshot the upstream seat
+// pool's comeback (#3949) would bring a drained slot back from. v0.7.28 alone never prunes auto-rehydrate captures.
+describe("SnapshotRepository.pruneAutoRehydrate: the comeback source of a drained seat pool slot", () => {
+  const HOUR = 3_600_000;
+  const stamp = (ms: number) => new Date(ms).toISOString().replace("T", " ").slice(0, 19);
+  /** A capture of rig-1 holding `nodeId` running with a resume token. */
+  const body = (nodeId: string, logicalId: string) => JSON.stringify({
+    rig: { id: "rig-1", name: "r01", createdAt: "2026-11-01 00:00:00", updatedAt: "2026-11-01 00:00:00" },
+    nodes: [{ id: nodeId, rigId: "rig-1", logicalId }], edges: [],
+    sessions: [{ id: `sess-${nodeId}`, nodeId, sessionName: `${logicalId.replace(".", "-")}@r01`, status: "running",
+      resumeType: "claude_id", resumeToken: `tok-${nodeId}`, restorePolicy: "resume_if_possible", lastSeenAt: null,
+      createdAt: "2026-11-01 00:00:00", origin: "launched", startupStatus: "ready", startupCompletedAt: null }],
+    activeOccupantsByNode: { [nodeId]: { kind: "resolved", sessionId: `sess-${nodeId}` } }, checkpoints: {},
+  });
+
+  it.each(["drained", "live"] as const)("with the slot %s: the drain's capture, older than 24 h and past `keep`, stays only while the slot is drained", (phase) => {
+    const db = new BetterSqlite3(":memory:");
+    try {
+      migrate(db, ALL_MIGRATIONS);
+      db.exec(`INSERT INTO rigs (id, name) VALUES ('rig-1', 'r01');
+        INSERT INTO nodes (id, rig_id, logical_id) VALUES ('node-model', 'rig-1', 'dev.impl'), ('node-w1', 'rig-1', 'dev.impl-s1'), ('node-x', 'rig-1', 'dev.other');`);
+      db.prepare(`INSERT INTO seat_pool_slots (slot_id, model_node_id, slot_number, node_id, phase, phase_changed_at, created_at)
+        VALUES ('slot-1', 'node-model', 1, 'node-w1', ?, '2026-11-01 00:00:00', '2026-11-01 00:00:00')`).run(phase);
+      const repo = new SnapshotRepository(db);
+      const now = Date.now();
+      const insert = (id: string, ageH: number, nodeId: string, logicalId: string) =>
+        db.prepare("INSERT INTO snapshots (id, rig_id, kind, data, created_at) VALUES (?, 'rig-1', 'auto-rehydrate', ?, ?)")
+          .run(id, body(nodeId, logicalId), stamp(now - ageH * HOUR));
+      insert("drain", 48, "node-w1", "dev.impl-s1");
+      for (let i = 0; i < 6; i++) insert(`other-${i}`, 40 - i, "node-x", "dev.other");
+      expect(repo.selectComebackSnapshot("rig-1", "node-w1", "dev.impl-s1").chosen?.id).toBe("drain");
+
+      expect(repo.pruneAutoRehydrate("rig-1", { keep: 1, batchSize: 100, nowMs: now })).toBeGreaterThan(0);
+      expect(repo.getSnapshot("drain") !== null).toBe(phase === "drained");
+      expect(repo.selectComebackSnapshot("rig-1", "node-w1", "dev.impl-s1").chosen?.id ?? null).toBe(phase === "drained" ? "drain" : null);
+      expect(repo.getSnapshot("other-5")).not.toBeNull(); // keep 1: the newest older capture
     } finally { db.close(); }
   });
 });

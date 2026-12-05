@@ -351,7 +351,8 @@ export class SnapshotRepository {
    *  Never deletes: a capture younger than 24 h (`created_at >= now - 24 h`, UTC), the `keep` newest older
    *  `auto-rehydrate` ones, another kind, the rig's newest snapshot whose occupant resolves with a resume token
    *  (`findLatestUsableSnapshot`'s rule), the one `findLatestRestoreUsable` returns (what `selectRestoreUsable` picks
-   *  without an id), or one an in-flight restore or launch holds (`holdForRestore`). The capture bounds the data it
+   *  without an id), one an in-flight restore or launch holds (`holdForRestore`), or the comeback source of a drained
+   *  seat pool slot (`comebackSources`). The capture bounds the data it
    *  reads (`newerUsable`, `skipResumeScan`); the drain reads on. */
   pruneAutoRehydrate(rigId: string, opts?: AutoRehydratePruneOptions): number {
     if (!autoRehydrateRetentionEnabled()) return 0;
@@ -365,10 +366,11 @@ export class SnapshotRepository {
 
     const held = heldForRestoreByDb.get(this.db);
     const restoreUsable = this.findLatestRestoreUsable(rigId)?.id;
-    // Oldest first, without the held ones and the restore pick. At most one more row (the newest resume-usable) can be
-    // held back below, so batchSize + 1 candidates are enough to fill a batch.
+    const comeback = this.comebackSources(rigId);
+    // Oldest first, without the held ones, the restore pick and the comeback sources. At most one more row (the newest
+    // resume-usable) can be held back below, so batchSize + 1 candidates are enough to fill a batch.
     const window = older.slice(keep).reverse()
-      .filter(({ id }) => !held?.has(id) && id !== restoreUsable)
+      .filter(({ id }) => !held?.has(id) && id !== restoreUsable && !comeback.has(id))
       .slice(0, batchSize + 1);
     if (window.length === 0) return 0;
     const resumeUsable = opts?.newerUsable ? null
@@ -376,6 +378,26 @@ export class SnapshotRepository {
     const victims = window.map(({ id }) => id).filter((id) => id !== resumeUsable).slice(0, batchSize);
     if (victims.length === 0) return 0;
     return this.db.prepare(`DELETE FROM snapshots WHERE id IN (${victims.map(() => "?").join(",")})`).run(...victims).changes;
+  }
+
+  /** T-027576 (the rebase on v0.7.28): the snapshots a seat pool's comeback would launch each drained slot of the rig
+   *  from (`selectComebackSnapshot`: the chosen one, or the capture whose recorded conflict stops the search). This
+   *  retention is the fork's and the comeback the upstream's (#3949); v0.7.28 alone never prunes `auto-rehydrate`, so
+   *  without this the prune could delete the drain's own capture and leave the slot with no qualifying snapshot. Empty
+   *  without the `seat_pool_slots` table or a drained slot with a node. */
+  private comebackSources(rigId: string): Set<string> {
+    const keep = new Set<string>();
+    if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'seat_pool_slots'").get()) return keep;
+    const drained = this.db.prepare(
+      `SELECT s.node_id, n.logical_id FROM seat_pool_slots s JOIN nodes n ON n.id = s.node_id
+        WHERE n.rig_id = ? AND s.phase = 'drained' AND s.node_id IS NOT NULL`
+    ).all(rigId) as Array<{ node_id: string; logical_id: string }>;
+    for (const slot of drained) {
+      const selection = this.selectComebackSnapshot(rigId, slot.node_id, slot.logical_id);
+      if (selection.chosen) keep.add(selection.chosen.id);
+      if (selection.conflict) keep.add(selection.conflict.snapshotId);
+    }
+    return keep;
   }
 
   /** The rig ids whose `auto-rehydrate` captures older than 24 h outnumber `keep`: the drain's work list. */
