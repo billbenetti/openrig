@@ -6988,11 +6988,12 @@ export class QueueRepository {
     if (!item) return null;
     let armed: { wake_kind: string; wake_ref: string; actor_session: string | null; ts: string | null } | undefined;
     try {
+      // T-007715: the arm of the row's current park; an earlier park's timer, still alive because another row is
+      // attached to it, is not this park's (it would read as a live timer and admit a dispatch to a gated row).
       armed = this.db.prepare(
         `SELECT w.wake_kind, w.wake_ref, t.actor_session, t.ts
            FROM queue_transition_wakes w LEFT JOIN queue_transitions t ON t.transition_id = w.transition_id
-          WHERE w.qitem_id = ? AND w.phase = 'armed'
-          ORDER BY w.transition_id DESC LIMIT 1`,
+          WHERE w.qitem_id = ? AND ${currentParkArmSql("w")}`,
       ).get(qitemId) as typeof armed;
     } catch {
       armed = undefined; // a database without the wake records: no wake to read
@@ -7000,7 +7001,7 @@ export class QueueRepository {
     const interval = armed?.wake_kind === "timer"
       ? (this.db.prepare("SELECT interval_seconds FROM watchdog_jobs WHERE job_id = ?").get(armed.wake_ref) as { interval_seconds: number } | undefined)
       : undefined;
-    const status = armed ? this.wakeRepo.getStatus(qitemId) : null;
+    const status = armed ? this.wakeRepo.getCurrentParkStatus(qitemId) : null;
     const destinations = this.resolveSessionAddresses(item.destination_session);
     const firstTake = item.claimed_at ? null : this.db.prepare(
       `SELECT MIN(ts) AS ts FROM queue_transitions
@@ -8542,7 +8543,10 @@ export class QueueRepository {
       }
       const blocker = qitem.blockedOn ?? null;
       const blockerRow = blocker ? this.getById(blocker) : null;
-      const armed = this.wakeRepo.getStatus(qitemId);
+      // What wakes the row NOW (T-007715, F1 of the lenses on the redesign): its current park's timer. A past park's
+      // timer, still alive because another row was attached to it, is not this row's: rearming it would give a gated
+      // row a new reminder, and moving it as a wait would leave it with nothing once that job ends.
+      const armed = this.wakeRepo.getCurrentParkStatus(qitemId);
       const armedJob = armed?.kind === "timer" && armed.live ? jobs.getById(armed.ref) : null;
       const ownTimer = armedJob?.state === "active" && this.wakeRepo.findLiveQitemsByAttachedWatchdog(armedJob.jobId).length === 0
         ? armedJob : null;
