@@ -1,5 +1,5 @@
 import { currentParkedOwnerNoInputFailure } from "./policies/parked-owner-consumer.js";
-import { currentParkArmSql } from "./current-park-arm.js";
+import { currentParkArmSql, localQueueWakeSource } from "./current-park-arm.js";
 import { resolveEscalationOwner, ESCALATION_HOP_TAG, hasConsumedEscalationHop } from "./escalation-owner.js";
 import { BACKLOG_FOLDED_TAG, createRecoveryLookup, findQueueRecovery, freshRecoveryId, recoveryTag } from "./queue-recovery.js";
 export { BACKLOG_FOLDED_TAG };
@@ -1270,13 +1270,16 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
     // The timer delivered one transition-specific notice (or recorded a failed
     // attempt). This existing sweep owns its bounded recovery, not another full
     // packet or a parked-owner replay. A real owner response ends the occurrence.
+    // The local wake records (#3917): an arm a queue transfer imported is the source host's history, not a park here.
+    let localWakesRead: string | undefined;
+    const localWakes = (): string => (localWakesRead ??= localQueueWakeSource(deps.db));
     const waitCandidate = (jobId: string): Candidate | null => {
       const job = deps.db.prepare("SELECT spec_yaml FROM watchdog_jobs WHERE job_id = ? AND state = 'active' AND policy = 'periodic-reminder'")
         .get(jobId) as { spec_yaml: string } | undefined;
       const notice = job ? queueWaitNotice(job.spec_yaml) : null;
       if (!notice || now.getTime() - Date.parse(notice.at) <= resolvePickupThresholdMinutes() * 60_000) return null;
       // The row whose current park this wait is (current-park-arm.ts), not merely the latest row ever armed with it.
-      const binding = deps.db.prepare(`SELECT w.qitem_id FROM queue_transition_wakes w WHERE w.wake_ref = ? AND ${currentParkArmSql("w")}
+      const binding = deps.db.prepare(`SELECT w.qitem_id FROM ${localWakes()} w WHERE w.wake_ref = ? AND ${currentParkArmSql("w", localWakes())}
         ORDER BY w.transition_id DESC LIMIT 1`).get(jobId) as { qitem_id: string } | undefined;
       const row = binding ? indexed(() => deps.queueRepo.getById(binding.qitem_id, { waiting: false })) : null;
       if (!row || row.state !== "blocked" || deps.queueRepo.getParkWakeStatus(row.qitemId)?.ref !== jobId) return null;
@@ -1561,7 +1564,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
     };
 
     const armedJobOf = (qitemId: string): string | undefined => (deps.db.prepare(
-      `SELECT w.wake_ref FROM queue_transition_wakes w WHERE w.qitem_id = ? AND ${currentParkArmSql("w")}`,
+      `SELECT w.wake_ref FROM ${localWakes()} w WHERE w.qitem_id = ? AND ${currentParkArmSql("w", localWakes())}`,
     ).get(qitemId) as { wake_ref: string } | undefined)?.wake_ref;
     /** A kind's rule, again, on the row as it is now (read live, without the lent indexes): the candidate it makes now,
      *  with its current route, reason and targets, or null when it no longer holds. */

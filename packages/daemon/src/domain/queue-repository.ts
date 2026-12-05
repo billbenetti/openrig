@@ -6964,9 +6964,9 @@ export class QueueRepository {
 
   /**
    * A seat pool's read of one seat's open rows (listOpenObligations' rows, order and limit) and, when the only open row
-   * is blocked, the facts of its park (ParkFacts): the current wake (the latest armed record, the one getStatus reads)
+   * is blocked, the facts of its park (ParkFacts): the current wake (the arm of its current park, current-park-arm.ts)
    * gives the transition that armed it (its actor and time) and, for a timer, its job's interval in any state of the job;
-   * getStatus says whether that wake is still armed and live. The row was taken at its claim, or else at its first move
+   * getCurrentParkStatus says whether that wake is still armed and live. The row was taken at its claim, or else at its first move
    * to in-progress by one of its destination's addresses (a seat that takes a row by update, with no claim).
    * `opts` (a seat pool with `return_long_gates`): its `to` and its `gates`, for poolSeatParkFacts.
    */
@@ -6990,10 +6990,11 @@ export class QueueRepository {
     try {
       // T-007715: the arm of the row's current park; an earlier park's timer, still alive because another row is
       // attached to it, is not this park's (it would read as a live timer and admit a dispatch to a gated row).
+      const wakes = this.wakeRepo.localWakes; // the local wakes (#3917): never an arm a queue transfer imported
       armed = this.db.prepare(
         `SELECT w.wake_kind, w.wake_ref, t.actor_session, t.ts
-           FROM queue_transition_wakes w LEFT JOIN queue_transitions t ON t.transition_id = w.transition_id
-          WHERE w.qitem_id = ? AND ${currentParkArmSql("w")}`,
+           FROM ${wakes} w LEFT JOIN queue_transitions t ON t.transition_id = w.transition_id
+          WHERE w.qitem_id = ? AND ${currentParkArmSql("w", wakes)}`,
       ).get(qitemId) as typeof armed;
     } catch {
       armed = undefined; // a database without the wake records: no wake to read
@@ -7078,7 +7079,7 @@ export class QueueRepository {
     let row: { ts: string | null } | undefined;
     try {
       row = this.db.prepare(
-        `SELECT MAX(t.ts) AS ts FROM queue_transition_wakes w JOIN queue_transitions t ON t.transition_id = w.transition_id
+        `SELECT MAX(t.ts) AS ts FROM ${this.wakeRepo.localWakes} w JOIN queue_transitions t ON t.transition_id = w.transition_id
           WHERE w.qitem_id = ? AND w.phase = 'fired'`,
       ).get(qitemId) as typeof row;
     } catch {

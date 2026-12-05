@@ -20,6 +20,12 @@ import type Database from "better-sqlite3";
 //
 // An arm whose transition is no longer in queue_transitions (retention archived the closed row's history, and a
 // reopen parked it again with no wake) is a past park's too.
+//
+// T-027576 (the rebase on v0.7.28): every form reads the LOCAL wakes, as the upstream's QueueWakeRepository does since
+// #3917: a wake record a queue transfer imported (queue_transfer_transition_origins) is the source host's history, never
+// an arm of a park here. The SQL forms take that source from their caller (localQueueWakeSource, once per reader), and
+// the latest-arm subquery reads the same source as the outer row, so an imported arm is neither current nor "latest".
+// "Raw" above means without the current-park rule, not without this filter.
 
 const SQL_ALIAS = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -28,11 +34,22 @@ function alias(w: string): string {
   return w;
 }
 
-/** SQL predicate: the queue_transition_wakes row aliased `w` is its row's latest arm. */
-export function latestParkArmSql(w: string): string {
+const WAKES_TABLE = "queue_transition_wakes";
+/** The local wake records: every record but those a queue transfer imported (#3917). */
+export const LOCAL_WAKES_SQL =
+  "(SELECT * FROM queue_transition_wakes WHERE transition_id NOT IN (SELECT transition_id FROM queue_transfer_transition_origins))";
+
+/** A wake source is one of the two forms localQueueWakeSource returns, never other SQL. */
+function wakeSource(source: string): string {
+  if (source !== WAKES_TABLE && source !== LOCAL_WAKES_SQL) throw new Error("current park arm: invalid wake source");
+  return source;
+}
+
+/** SQL predicate: the wake record aliased `w` (read from `source`) is its row's latest arm in that same source. */
+export function latestParkArmSql(w: string, source: string = WAKES_TABLE): string {
   const a = alias(w);
   return `${a}.transition_id = (
-    SELECT MAX(${a}_cpa_latest.transition_id) FROM queue_transition_wakes ${a}_cpa_latest
+    SELECT MAX(${a}_cpa_latest.transition_id) FROM ${wakeSource(source)} ${a}_cpa_latest
      WHERE ${a}_cpa_latest.qitem_id = ${a}.qitem_id AND ${a}_cpa_latest.phase = 'armed'
   )`;
 }
@@ -47,10 +64,11 @@ export function parkUnbrokenSinceSql(w: string): string {
   )`;
 }
 
-/** SQL predicate: the queue_transition_wakes row aliased `w` is the arm of its row's current park. */
-export function currentParkArmSql(w: string): string {
+/** SQL predicate: the wake record aliased `w` is the arm of its row's current park. `source` is the one the reader
+ *  selects `w` from (localQueueWakeSource): the latest-arm subquery reads it too. */
+export function currentParkArmSql(w: string, source: string = WAKES_TABLE): string {
   const a = alias(w);
-  return `${a}.phase = 'armed' AND ${latestParkArmSql(a)} AND ${parkUnbrokenSinceSql(a)}
+  return `${a}.phase = 'armed' AND ${latestParkArmSql(a, source)} AND ${parkUnbrokenSinceSql(a)}
     AND EXISTS (SELECT 1 FROM queue_transitions ${a}_cpa_own WHERE ${a}_cpa_own.transition_id = ${a}.transition_id)`;
 }
 
@@ -63,24 +81,29 @@ export interface CurrentParkArmRow {
   delivery_status: string | null;
 }
 
-/** The arm of the row's current park, or undefined (never parked with a wake, or parked again since with none). */
-export function currentParkArm(db: Database.Database, qitemId: string): CurrentParkArmRow | undefined {
-  return db.prepare(`SELECT * FROM queue_transition_wakes w WHERE w.qitem_id = ? AND ${currentParkArmSql("w")}`)
+/** The arm of the row's current park among the local wakes, or undefined (never parked with a wake, or parked again
+ *  since with none). `source` defaults to localQueueWakeSource(db); a reader that holds it passes it. */
+export function currentParkArm(db: Database.Database, qitemId: string, source: string = localQueueWakeSource(db)): CurrentParkArmRow | undefined {
+  const s = wakeSource(source);
+  return db.prepare(`SELECT * FROM ${s} w WHERE w.qitem_id = ? AND ${currentParkArmSql("w", s)}`)
     .get(qitemId) as CurrentParkArmRow | undefined;
 }
 
 /** The blocked rows whose current park is attached to `jobId` (`--wake-watchdog`) and has not consumed it yet. A
  *  retained attempt never consumes an attachment; a failed one consumes it only when `repeating` is false (a one-shot
  *  timer; a repeating wait retries). This is the attachment's consumption rule, not the current-arm rule above. */
-export function liveWatchdogAttachments(db: Database.Database, jobId: string, repeating: boolean): Array<{ qitemId: string; state: string }> {
+export function liveWatchdogAttachments(
+  db: Database.Database, jobId: string, repeating: boolean, source: string = localQueueWakeSource(db),
+): Array<{ qitemId: string; state: string }> {
+  const s = wakeSource(source);
   return db.prepare(
     `SELECT DISTINCT w.qitem_id, q.state
-       FROM queue_transition_wakes w
+       FROM ${s} w
        JOIN queue_items q ON q.qitem_id = w.qitem_id
       WHERE w.wake_ref = ? AND w.wake_kind = 'watchdog' AND q.state = 'blocked'
-        AND ${currentParkArmSql("w")}
+        AND ${currentParkArmSql("w", s)}
         AND NOT EXISTS (
-          SELECT 1 FROM queue_transition_wakes f
+          SELECT 1 FROM ${s} f
            WHERE f.qitem_id = w.qitem_id AND f.phase = 'fired'
              AND f.wake_ref = w.wake_ref AND f.transition_id > w.transition_id
              AND (f.delivery_status IS NULL OR f.delivery_status != 'retained')
@@ -114,6 +137,6 @@ export function readWithCurrentParkBoundary<T>(read: (boundary: string) => T): T
 
 export function localQueueWakeSource(db: Database.Database): string {
   return db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'queue_transfer_transition_origins'").get()
-    ? "(SELECT * FROM queue_transition_wakes WHERE transition_id NOT IN (SELECT transition_id FROM queue_transfer_transition_origins))"
-    : "queue_transition_wakes";
+    ? LOCAL_WAKES_SQL
+    : WAKES_TABLE;
 }

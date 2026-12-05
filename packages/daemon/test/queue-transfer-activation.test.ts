@@ -15,6 +15,7 @@ import { AUTHORIZATION_KIND, RECEIPT_KIND, authorizationDigest, parseAuthorizati
 import { QueueTransferStaging } from "../src/domain/queue-transfer-staging.js";
 import { QueueTransitionLog } from "../src/domain/queue-transition-log.js";
 import { QueueWakeRepository } from "../src/domain/queue-wake-repository.js";
+import { currentParkArm, liveWatchdogAttachments } from "../src/domain/current-park-arm.js";
 import { MissionControlActionLog } from "../src/domain/mission-control/mission-control-action-log.js";
 import { replayTransfer } from "../src/domain/queue-transfer-recovery.js";
 
@@ -139,6 +140,25 @@ it.each([false, true])("keeps source timer evidence as history without a local t
   expect(db.prepare("SELECT 1 FROM watchdog_jobs").get()).toBeUndefined();
   expect(wakes.getStatus("qitem-a")).toBeNull();
   expect(wakes.findQitemsByGeneratedTimer("source-timer")).toEqual([]);
+  // T-027576: the fork's current-park readers read the local wakes too (#3917): the imported arm is no park here.
+  const repo = new QueueRepository(db, new EventBus(db));
+  expect(currentParkArm(db, "qitem-a")).toBeUndefined();
+  expect(wakes.getCurrentParkStatus("qitem-a")).toBeNull();
+  expect(repo.getParkWakeStatus("qitem-a")).toBeNull();
+  expect(repo.listPoolSeatRowFacts("daemon@kernel", 1, { returnTo: "daemon@kernel", returnGates: [] }).parked)
+    .toMatchObject({ qitemId: "qitem-a", parkActor: null, parkedAt: null, wakeFiredAt: null });
+});
+
+it("keeps an imported watchdog arm out of the fork's live attachments and reminders (T-027576, #3917)", () => {
+  const input = stage("blocked", false, `INSERT INTO queue_transitions (transition_id, qitem_id, ts, state, actor_session)
+    VALUES (50, 'qitem-a', '1', 'blocked', 'a@old');
+    INSERT INTO queue_transition_wakes VALUES (50, 'qitem-a', 'armed', 'watchdog', 'source-job', NULL);`);
+  service.activate(input);
+  const wakes = new QueueWakeRepository(db);
+  expect(currentParkArm(db, "qitem-a")).toBeUndefined();
+  expect(liveWatchdogAttachments(db, "source-job", true)).toEqual([]);
+  expect(liveWatchdogAttachments(db, "source-job", false)).toEqual([]);
+  expect(wakes.servedByOwnRepeatingReminder("qitem-a")).toBe(false);
 });
 
 it.each(["continuation: inspect the result", "no current plan"])("keeps only the current imported park plan (%s) when restoring a wait", note => {
