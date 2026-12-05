@@ -67,7 +67,8 @@ interface WakeRow {
 /** Persistence + live-state projection for transition-bound park wakes. */
 export class QueueWakeRepository {
   private readonly available: boolean;
-  private readonly localWakes: string;
+  /** The local wake records (localQueueWakeSource, #3917), read once per connection; current-park-arm.ts readers take it. */
+  readonly localWakes: string;
   /** One lookup statement for this connection, prepared on first use: history reads call it once per transition, and
    *  compiling it each time dominated their cost. It holds no result; every call reads afresh. */
   private lookup: Database.Statement | undefined;
@@ -166,7 +167,7 @@ export class QueueWakeRepository {
    *  is no longer current, as getStatus reads it. */
   getCurrentParkStatus(qitemId: string): ParkWakeStatus | null {
     if (!this.available) return null;
-    let armed = currentParkArm(this.db, qitemId) ?? undefined;
+    let armed = currentParkArm(this.db, qitemId, this.localWakes) ?? undefined;
     if (armed && this.retiredSince(qitemId, armed.transition_id)) armed = undefined;
     return this.statusWithBlocker(qitemId, armed, this.currentBlock(qitemId));
   }
@@ -240,7 +241,7 @@ export class QueueWakeRepository {
     if (!this.available) return false;
     // The current park's arm (current-park-arm.ts): a row that has left `blocked` since an earlier arm and was blocked
     // again with no wake of its own (a gate or a person) is not served by that earlier park's reminder.
-    const armed = currentParkArm(this.db, qitemId);
+    const armed = currentParkArm(this.db, qitemId, this.localWakes);
     if (!armed || armed.wake_kind !== "watchdog") return false;
     const job = this.db.prepare(
       `SELECT j.policy, j.spec_yaml, j.state, j.target_session, q.destination_session, q.state AS row_state
