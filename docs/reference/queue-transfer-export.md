@@ -31,6 +31,8 @@ The command opens the source database read-only. Set `OPENRIG_HOME` (and `OPENRI
 
 A transition can carry `writerRuntime`. OpenRig records it at the write when it can match the recorded writer's occupant generation to a managed launch or runtime switch. With no matching evidence, the field is absent. This includes writes relayed without origin runtime evidence and transitions written before this field existed. The runtime is a label, independent of authorization, model and review independence. It remains attached to the transition after the writer's seat changes runtime or retires. An older importer can read a valid v2 archive and drop this optional field because it inserts only the columns it knows.
 
+On this fork, a transition also carries `blockedOn`: the gate the row was parked on at a `blocked` transition, and `null` on the others (migration 174). A scrubbed row exports it as `null`, as the erasure clears it. A store from before that migration exports the field absent, and an upstream or older importer drops it the same way.
+
 The origin identity is `(hostId, mintedAt)`. There is no `origin.generation`: the numeric host counter shown in the v3 archive and receipt examples is not a source identity field. Activation ordering and the receipt format belong to later work.
 
 `origin.openrigVersion` is the version bundled with the exporting CLI; it can differ from the running daemon's version. `origin.schemaMigration` records the source database's schema migration.
