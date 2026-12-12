@@ -4,7 +4,9 @@ import type Database from "better-sqlite3";
 import type { StopPrecondition } from "./seat-lifecycle-service.js";
 import type { ArbitratedSeatState } from "./activity-taxonomy.js";
 import { deriveCanonicalSessionName } from "./session-name.js";
-import { physicalSessionName } from "./session-registry.js";
+import { hasOtherSeatHistory, physicalSessionName, resolveCurrentSessionAddress } from "./session-registry.js";
+import type { WatchdogJob } from "./watchdog-jobs-repository.js";
+import { parseWatchdogSpec, watchdogJobTarget } from "./watchdog-policy-engine.js";
 import { FALLBACK_ACTOR, type PoolSeatReturnOpts, type PoolSeatRowFacts, type QueueRepository } from "./queue-repository.js";
 import { OPENRIG_SENDER } from "../lib/pane-envelope.js";
 import type { Node } from "./types.js";
@@ -15,6 +17,9 @@ import { signalEligibleForAutomation } from "./provider/provider-policy.js";
 import type { UsageLimitPool } from "./provider/provider-signals.js";
 import type { ProviderSignal } from "./provider/provider-types.js";
 import {
+  FORK_SEAT_POOL_POLICY_NAME,
+  forkSeatPoolDispatchWindow,
+  parseSeatPoolSpec,
   seatPoolLeftStopped,
   SEAT_POOL_DRAIN_ENDED,
   SEAT_POOL_DRAIN_EVENTS,
@@ -832,6 +837,109 @@ export function readForkSeatPoolState(deps: ForkSeatPoolStateReaderDeps, job: { 
     lastScaleAt: deps.slots.lastScaleAt(job.jobId),
     ...(readLoad ? { forkHostLoadPerCpuPercent: forkHostLoadPerCpuPercent(deps.hostSample!()) } : {}),
     ...(longGates && deps.acceptsDestination && !deps.acceptsDestination(longGates.to) ? { returnLongGatesRefused: true as const } : {}),
+  };
+}
+
+/** A seat's rows inside a pool's dispatch window, as the parked-owner reminder asks for them (inPoolDispatchWindow). */
+export type PoolDispatchWindowReader = (sessionName: string, qitemIds: string[]) => ReadonlySet<string>;
+
+/** What reading a seat's dispatch window in the fork's pools takes (readForkSeatPoolDispatchWindow, T-031314). */
+export interface ForkSeatPoolDispatchWindowReads {
+  db: Database.Database;
+  jobsRepo: { listActive(): Array<Pick<WatchdogJob, "jobId" | "policy" | "specYaml" | "targetSession" | "intervalSeconds" | "scanIntervalSeconds">> };
+  /** The pool's state as the policy's plan reads it (startup.ts's readPoolState), with the usage and busy reads given. */
+  readState(
+    job: { jobId: string; targetSession: string; spec: SeatPoolSpec },
+    usageLimited: ReadonlySet<string>,
+    busy: ReadonlyMap<string, string | null> | undefined,
+  ): SeatPoolState;
+  /** The seats out of provider usage, read without waiting: the limits the pools' latest reads remembered
+   *  (SeatPoolUsageLimitMemory, each until its reset). */
+  usageLimited(): ReadonlySet<string>;
+  /** The pool's latest busy read (readForkSeatPoolBusyCandidates) and when it was made, or undefined. Asked only for a
+   *  spec with `dispatch_to_parked.busy_processes`; absent, or older than two of the job's evaluations, none is used. */
+  latestBusyRead?(jobId: string): { atMs: number; busy: ReadonlyMap<string, string | null> } | undefined;
+  now(): number;
+}
+
+/**
+ * mvschwarz/openrig#4502 (#4558), ported to the fork's pools (T-031314): which of `qitemIds`, rows of the seat
+ * `sessionName`, are inside the dispatch window of an active `fork-seat-pool` job whose model seat that is
+ * (forkSeatPoolDispatchWindow). The upstream's reader (readSeatPoolDispatchWindow, seat-pool-executor.ts) reads only the
+ * upstream's `seat-pool` jobs and finds their model by the upstream's `model_node_id`, so with the VM's pools, all of them
+ * the fork's, it left every row in the reminder (REVISAO-F1 of T-031266, B1). This reader leaves that one as it is.
+ *
+ * The fork's pool finds its model as its policy does: the job's target (watchdogJobTarget over its stored spec), the seat
+ * whose latest session has that name now (readForkSeatPoolState). Only a pool that can dispatch has a window: an active
+ * job whose spec reads (parseSeatPoolSpec), not under `drain`, its model found and its rig not being restored. Its state is
+ * read as the plan reads it, with the usage limits remembered now (`usageLimited`) and, under `busy_processes`, the
+ * pool's latest busy read while it is no older than two of the job's evaluations; without one, every seat counts as busy.
+ * The cadence is the job's as the scheduler reads it (`scanIntervalSeconds`, or else `intervalSeconds`), and the demand
+ * command's answer counts as the policy counts it (two `intervalSeconds`).
+ *
+ * `sessionName` is the model seat when the queue reaches the model's node by it now (an adopted physical session too), or,
+ * when no node holds it now, when it is the pool's target and no other seat's session holds or held that spelling, as the
+ * upstream's reader reads its model seat (#4590). A name another node holds now is not the model seat.
+ */
+export function readForkSeatPoolDispatchWindow(deps: ForkSeatPoolDispatchWindowReads, sessionName: string, qitemIds: readonly string[]): Set<string> {
+  const inWindow = new Set<string>();
+  const asked = new Set(qitemIds);
+  if (asked.size === 0) return inWindow;
+  const latestNode = deps.db.prepare("SELECT node_id FROM sessions WHERE session_name = ? ORDER BY id DESC LIMIT 1");
+  for (const job of deps.jobsRepo.listActive()) {
+    if (job.policy !== FORK_SEAT_POOL_POLICY_NAME) continue;
+    let targetSession: string;
+    let spec: SeatPoolSpec;
+    try {
+      const parsed = parseWatchdogSpec(job.specYaml);
+      const pool = parseSeatPoolSpec(parsed.context);
+      if (!("spec" in pool)) continue;
+      targetSession = watchdogJobTarget(job, parsed.target).session;
+      spec = pool.spec;
+    } catch {
+      continue; // a spec that doesn't read holds the pool (makeSeatPoolPolicy): no window
+    }
+    if (spec.drain) continue;
+    // The model's node as readForkSeatPoolState finds it, read first so a seat that is no pool's model costs no pool read.
+    const modelNodeId = (latestNode.get(physicalSessionName(deps.db, targetSession)) as { node_id: string } | undefined)?.node_id;
+    if (!modelNodeId || !isForkModelSeatName(deps.db, modelNodeId, targetSession, sessionName)) continue;
+    const cadence = job.scanIntervalSeconds ?? job.intervalSeconds;
+    const nowMs = deps.now();
+    const busyRead = spec.dispatchToParked?.busyProcesses?.length ? deps.latestBusyRead?.(job.jobId) : undefined;
+    const busy = busyRead && nowMs - busyRead.atMs <= 2 * cadence * 1000 ? busyRead.busy : undefined;
+    const state = deps.readState({ jobId: job.jobId, targetSession, spec }, deps.usageLimited(), busy);
+    if (state.model?.nodeId !== modelNodeId) continue;
+    for (const qitemId of forkSeatPoolDispatchWindow(spec, state, cadence, nowMs, 2 * job.intervalSeconds * 1000)) {
+      if (asked.has(qitemId)) inWindow.add(qitemId);
+    }
+  }
+  return inWindow;
+}
+
+/** Whether the seat named `sessionName` is the fork pool's model seat (readForkSeatPoolDispatchWindow): by the node the name
+ *  reaches now, as the queue resolves it (an adopted physical session included); when it reaches no single node now, by
+ *  the pool's target, unless another seat's session holds or held that spelling. */
+function isForkModelSeatName(db: Database.Database, modelNodeId: string, targetSession: string, sessionName: string): boolean {
+  const current = resolveCurrentSessionAddress(db, sessionName);
+  if (current !== null) return current.nodeId === modelNodeId;
+  return sessionName === targetSession && !hasOtherSeatHistory(db, sessionName, modelNodeId);
+}
+
+/**
+ * The parked-owner reminder's dispatch window over both pools (startup.ts, T-031314): a row inside the window of any of
+ * `readers` (the upstream's `seat-pool`, the fork's `fork-seat-pool`) is left out. A reader that throws gives no row, so
+ * every row it would have read stays in the reminder, and the others still answer; an absent reader is skipped.
+ */
+export function unionPoolDispatchWindows(readers: ReadonlyArray<PoolDispatchWindowReader | undefined>): PoolDispatchWindowReader {
+  return (sessionName, qitemIds) => {
+    const inWindow = new Set<string>();
+    for (const reader of readers) {
+      if (!reader) continue;
+      try {
+        for (const qitemId of reader(sessionName, qitemIds)) inWindow.add(qitemId);
+      } catch { /* a window that can't be read leaves its rows in the reminder */ }
+    }
+    return inWindow;
   };
 }
 
