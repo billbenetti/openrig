@@ -211,7 +211,7 @@ import { runSeatPoolDispatchGuard } from "./domain/seat-pool-dispatch-guard.js";
 import { readProcTmuxPane } from "./domain/seat-pool-busy.js";
 import { readProcessTable } from "./domain/process-table.js";
 import {
-  readForkSeatPoolBusyCandidates, readForkSeatPoolState, runForkSeatPoolCommand, ForkSeatPoolExecutor, ForkSeatPoolSlots, forkSeatPoolQueueEffects, forkSeatPoolUsageLimitPools,
+  readForkSeatPoolBusyCandidates, readForkSeatPoolDispatchWindow, readForkSeatPoolState, runForkSeatPoolCommand, unionPoolDispatchWindows, ForkSeatPoolExecutor, ForkSeatPoolSlots, forkSeatPoolQueueEffects, forkSeatPoolUsageLimitPools,
   forkSlotMemberFragment,
 } from "./domain/fork-seat-pool-executor.js";
 import { LaunchBudget, launchBudgetLimits, sampleHost } from "./domain/launch-budget.js";
@@ -3075,7 +3075,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       process.platform === "linux" ? readProcTmuxPane(pid, procEnvironmentIo) : null;
     // For a spec with dispatch_to_parked.busy_processes: the seats that could take a row now (free or parked), and why
     // each is busy with heavy local work, or null. Undefined for any other spec (nothing read).
-    const busyPoolSessions = async (
+    const readBusyPoolSessions = async (
       job: { jobId: string; targetSession: string; spec: SeatPoolSpec }, usageLimited?: ReadonlySet<string>,
     ): Promise<ReadonlyMap<string, string | null> | undefined> => {
       if (!job.spec.dispatchToParked?.busyProcesses?.length) return undefined;
@@ -3085,6 +3085,18 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         processPane: processTmuxPane,
         processes: readProcessTable,
       });
+    };
+    // T-031314: each pool's latest busy read (the plan's or the executor's recheck), timed from when it started, for the
+    // parked-owner reminder's dispatch window, which reads without waiting (readForkSeatPoolDispatchWindow uses it only
+    // while it is fresh, and without it counts every seat as busy).
+    const forkSeatPoolBusyReads = new Map<string, { atMs: number; busy: ReadonlyMap<string, string | null> }>();
+    const busyPoolSessions = async (
+      job: { jobId: string; targetSession: string; spec: SeatPoolSpec }, usageLimited?: ReadonlySet<string>,
+    ): Promise<ReadonlyMap<string, string | null> | undefined> => {
+      const atMs = Date.now();
+      const busy = await readBusyPoolSessions(job, usageLimited);
+      if (busy) forkSeatPoolBusyReads.set(job.jobId, { atMs, busy });
+      return busy;
     };
     // The seats whose provider account is out of usage, as the wake ladder reads them: the plan reads them, and the run
     // again just before each add, launch and relaunch. A seat stays limited until the reset it stated (#2917), which the
@@ -3347,10 +3359,23 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
               queueRecoveryOwnedAmong(db, qitemIds, (qitemId) => queueRepoInstance.getById(qitemId, { waiting: false })),
             // #4502: a row an armed seat pool is about to move is the pool's while inside its dispatch window. An unarmed
             // pool's job moves nothing, so it has no window.
-            ...(seatPoolArmed.armed
-              ? { inPoolDispatchWindow: (sessionName: string, qitemIds: string[]) => readSeatPoolDispatchWindow(
-                { ...seatPoolReads, rigRepo, slots: seatPoolSlots, jobsRepo: watchdogJobsRepoInstance }, sessionName, qitemIds) }
-              : {}),
+            // T-031314: and a row a fork seat pool (`fork-seat-pool`, every pool of the VM) is about to move, inside its own
+            // window (readForkSeatPoolDispatchWindow), read with the plan's own reader. Either reader that throws leaves
+            // only its own rows in the reminder (unionPoolDispatchWindows).
+            inPoolDispatchWindow: unionPoolDispatchWindows([
+              seatPoolArmed.armed
+                ? (sessionName: string, qitemIds: string[]) => readSeatPoolDispatchWindow(
+                  { ...seatPoolReads, rigRepo, slots: seatPoolSlots, jobsRepo: watchdogJobsRepoInstance }, sessionName, qitemIds)
+                : undefined,
+              (sessionName: string, qitemIds: string[]) => readForkSeatPoolDispatchWindow({
+                db,
+                jobsRepo: watchdogJobsRepoInstance,
+                readState: readPoolState,
+                usageLimited: () => seatPoolUsageLimitMemory.limited([], Date.now()),
+                latestBusyRead: (jobId) => forkSeatPoolBusyReads.get(jobId),
+                now: () => Date.now(),
+              }, sessionName, qitemIds),
+            ]),
             listTransitions: (qitemId: string) =>
               queueRepoInstance
                 .listTransitions(qitemId)

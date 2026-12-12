@@ -1351,6 +1351,88 @@ export function planSeatPool(spec: SeatPoolSpec, state: SeatPoolState, nowMs: nu
   return { intents, reason, target, current };
 }
 
+/** The busy reason the dispatch window gives a seat that the latest busy read did not look at (forkSeatPoolDispatchWindow):
+ *  it names no process (seatPoolBusyFromProcess), so the plan reads it as a read that failed, which takes no row. */
+export const SEAT_POOL_WINDOW_BUSY_UNREAD = "busy read not current for the dispatch window";
+
+/**
+ * mvschwarz/openrig#4502 (#4558), ported to the fork's pool (T-031314): the rows to the model the pool is about to move,
+ * inside its dispatch window. The parked-owner reminder leaves them out (parked-owner-consumer.ts, inPoolDispatchWindow),
+ * so the model seat is not woken for a row a seat of the pool takes a moment later. The upstream's window
+ * (seatPoolDispatchWindow in policies/seat-pool.ts) reads only the upstream's `seat-pool` jobs and their planner; this
+ * one asks the fork's planner itself, so the window can never promise what planSeatPool would not do.
+ *
+ * A row is in the window when all of these hold, the pool read as it stands now (`state`):
+ * - the pool can dispatch at all: not under `drain`, its model found and its rig not being restored;
+ * - the row is pending to the model and the pool's to hand out (with `dispatch_tag`, only a row carrying it), as the plan
+ *   reads it, and its wait can be read;
+ * - its wait has not passed `dispatch_after_s` plus `evaluationSeconds` (the job's next scheduled evaluation) yet: the
+ *   end of its window;
+ * - and planSeatPool, asked at the last moment of that window (the row waiting by then), either dispatches it (to a free
+ *   seat or to one parked on its own wait), or leaves it among the rows no seat takes but within the seats the same plan
+ *   brings up for them: the seats it launches that were being added and hold no work, and the seats it adds. The plan
+ *   at that moment reads the cooldown after the latest add or removal, the demand command's answer (the one read now,
+ *   carried to that moment only while it is fresh now: the job asks the command again at every evaluation, so the plan
+ *   then reads an answer as fresh; one already stale now stays stale, and holds) and the pool's room under `max` and its
+ *   usage limit as they stand then, the rows that wait by then, in the
+ *   pool's own order (priority rank, then the longest waiting), and the rows a seat refused (refusedBy).
+ *
+ * Every doubt keeps the row in the reminder: with `dispatch_to_parked.busy_processes`, a seat the latest busy read did not
+ * look at (no `busyProcess`) counts as busy (SEAT_POOL_WINDOW_BUSY_UNREAD), never as free, where the plan itself would
+ * read it as holding nothing back. A row the pool has not moved once its window ends comes back to the reminder, as
+ * upstream. Pure: the same spec, state and clock always give the same window.
+ */
+export function forkSeatPoolDispatchWindow(
+  spec: SeatPoolSpec,
+  state: SeatPoolState,
+  evaluationSeconds: number,
+  nowMs: number,
+  sampleMaxAgeMs: number,
+): Set<string> {
+  const window = new Set<string>();
+  if (spec.drain || !state.model || state.restoring) return window;
+  const modelSession = state.model.sessionName;
+  const busyRule = (spec.dispatchToParked?.busyProcesses?.length ?? 0) > 0;
+  const read: SeatPoolState = busyRule
+    ? { ...state, slots: state.slots.map((slot) => (slot.busyProcess === undefined ? { ...slot, busyProcess: SEAT_POOL_WINDOW_BUSY_UNREAD } : slot)) }
+    : state;
+  // As planSeatPool's `movable`: a waiting row to the model (with dispatch_tag, carrying it) or to a seat the pool removed;
+  // never a row to one of the pool's seats still on record.
+  const seats = new Set(read.slots.filter((slot) => slot.nodeId === null || slot.nodeExists).map((slot) => slot.sessionName));
+  // The job refreshes the demand sample at every evaluation: an answer fresh now is one the plan at the end of the
+  // window reads as fresh too; one already stale now stays stale.
+  const demandFreshNow = read.demand !== null && nowMs - Date.parse(read.demand.sampledAt) <= sampleMaxAgeMs;
+  const waitsAt = (row: SeatPoolPendingRow, atMs: number) => atMs - Date.parse(row.waitingSince) >= spec.dispatchAfterSeconds * 1000;
+  const poolRow = (row: SeatPoolPendingRow) => !seats.has(row.destination)
+    && (row.destination !== modelSession || spec.dispatchTag === null || row.tags.includes(spec.dispatchTag));
+  for (const row of read.pending) {
+    if (row.destination !== modelSession || !poolRow(row)) continue;
+    const waitingSinceMs = Date.parse(row.waitingSince);
+    if (!Number.isFinite(waitingSinceMs)) continue;
+    const windowEndMs = waitingSinceMs + (spec.dispatchAfterSeconds + evaluationSeconds) * 1000;
+    if (!(nowMs < windowEndMs)) continue;
+    const atMs = windowEndMs - 1;
+    const atRead: SeatPoolState = demandFreshNow && read.demand
+      ? { ...read, demand: { ...read.demand, sampledAt: new Date(atMs).toISOString() } }
+      : read;
+    const plan = planSeatPool(spec, atRead, atMs, sampleMaxAgeMs);
+    const dispatched = new Set(plan.intents.flatMap((intent) => (intent.kind === "dispatch" ? [intent.qitemId] : [])));
+    if (dispatched.has(row.qitemId)) {
+      window.add(row.qitemId);
+      continue;
+    }
+    // The rows no seat takes at that moment, in the plan's order, and the seats the same plan brings up for them.
+    const left = read.pending.filter((other) => poolRow(other) && waitsAt(other, atMs) && !dispatched.has(other.qitemId));
+    const empty = new Set(read.slots.filter((slot) => (slot.phase === "adding" || slot.phase === "added")
+      && slot.openRows === 0 && slot.heldMessages === 0).map((slot) => slot.slotId));
+    const coming = plan.intents.reduce((count, intent) => count
+      + (intent.kind === "add" ? intent.count : intent.kind === "launch" && empty.has(intent.slotId) ? 1 : 0), 0);
+    const index = left.findIndex((other) => other.qitemId === row.qitemId);
+    if (index >= 0 && index < coming) window.add(row.qitemId);
+  }
+  return window;
+}
+
 /** A plan with nothing to do for one of these says so in the job's history (`seat_pool_held`); any other is quiet.
  *  `max_reached`: the pool wants more seats than `max` leaves room for (an adopted seat, stopped or not, and a seat
  *  draining both take room), so a pool that doesn't grow says why. */
