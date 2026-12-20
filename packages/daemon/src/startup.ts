@@ -3199,7 +3199,11 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         lifecycle: (nodeId, fn) => tmuxAdapter.deliveryGuard ? tmuxAdapter.deliveryGuard.lifecycle([nodeId], fn) : fn(),
         stopPrecondition: (nodeId) => ({ nodeId, sessionId: latestSession(nodeId)?.id ?? null }),
         stopSlot: async ({ sessionName, expected }) => {
-          const stopped = await forkSeatPoolStops.stopSeat({ seatRef: sessionName, reason: "seat-pool drain", operator: null, expected });
+          // #4334 (v0.8.0): the pool's own stop records no stop before a first start (as the upstream pool's, above): a slot
+          // added with launch:false and not launched yet would else stay "kept down" for restore, rig up and keep_alive.
+          // It is refused as no_session, which the executor reads as stopped (STOPPED_CODES) and goes on to remove.
+          const stopped = await forkSeatPoolStops.stopSeat({ seatRef: sessionName, reason: "seat-pool drain", operator: null, expected,
+            recordBeforeFirstStart: false });
           return stopped.ok ? { ok: true }
             : { ok: false, code: stopped.code, error: stopped.message, ...(stopped.stopPhase === "kill_attempted" ? { killAttempted: true } : {}) };
         },
