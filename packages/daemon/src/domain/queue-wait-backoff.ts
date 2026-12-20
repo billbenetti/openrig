@@ -114,7 +114,7 @@ export function refreshQueueWaits(db: Database.Database, jobs: WatchdogJobsRepos
     // that left and was parked again on the same blocker with no wake, or with another one, is not reminded by it.
     localWakes ??= localQueueWakeSource(db);
     const ownPark = row?.state === "blocked" && row.blocked_on === state.blocker && db.prepare(
-      `SELECT 1 FROM ${localWakes} w WHERE w.qitem_id = ? AND w.wake_ref = ? AND ${currentParkArmSql("w", localWakes)}`,
+      `SELECT 1 FROM ${localWakes} w WHERE w.qitem_id = ? AND w.wake_ref = ? AND ${currentParkArmSql(db, "w", localWakes)}`,
     ).get(state.qitemId, job.jobId) !== undefined;
     if (!ownPark) {
       // Only a current park's unconsumed attachment keeps the wait alive, not one a past park once made.
