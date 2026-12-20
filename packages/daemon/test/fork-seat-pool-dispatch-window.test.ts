@@ -36,7 +36,7 @@ import {
   readForkSeatPoolState,
   type ForkSeatPoolEffects,
 } from "../src/domain/fork-seat-pool-executor.js";
-import { forkSeatPoolDispatchWindow, makeSeatPoolPolicy, parseSeatPoolSpec, type SeatPoolSpec, type SeatPoolState } from "../src/domain/policies/fork-seat-pool.js";
+import { forkSeatPoolDispatchWindow, forkSeatPoolOwnedRows, makeSeatPoolPolicy, parseSeatPoolSpec, SEAT_POOL_OWNED_EVALUATIONS, type SeatPoolSlotView, type SeatPoolSpec, type SeatPoolState } from "../src/domain/policies/fork-seat-pool.js";
 import { makeParkedOwnerConsumerPolicy, makeRigAnchor, PARKED_OWNER_POLICY_NAME } from "../src/domain/policies/parked-owner-consumer.js";
 import type { Policy, PolicyJob } from "../src/domain/policies/types.js";
 import type { ArbitratedSeatState } from "../src/domain/activity-taxonomy.js";
@@ -73,6 +73,8 @@ class World {
   readonly model: Seat;
   jobId = "";
   readonly mode = new Map<string, Mode>();
+  /** Since when a seat's activity is as it is (its `changedAt`); IDLE_SINCE when not set. */
+  readonly changedAt = new Map<string, string>();
   /** The seats out of usage, as the pools' usage memory remembers them (startup.ts's seatPoolUsageLimitMemory). */
   limited = new Set<string>();
   /** The pool's latest busy read, as startup.ts keeps it from busyPoolSessions. */
@@ -148,7 +150,7 @@ class World {
     const mode = this.mode.get(nodeId) ?? "idle";
     return {
       seatNodeId: nodeId, activity: mode === "working" ? "running" : "idle-at-prompt", needsInput: { count: 0, reason: null },
-      needsInputEvidence: null, backgroundWork: null, decidedBy: null, seq: 1, changedAt: IDLE_SINCE, rungs: [], lastSwap: null,
+      needsInputEvidence: null, backgroundWork: null, decidedBy: null, seq: 1, changedAt: this.changedAt.get(nodeId) ?? IDLE_SINCE, rungs: [], lastSwap: null,
     } as unknown as ArbitratedSeatState;
   }
 
@@ -401,14 +403,17 @@ describe("fork seat pool: the parked-owner reminder and the pool's dispatch wind
     expect(w.forkWindow(MODEL, [q])).toEqual([q]);
   });
 
-  it("A full pool has no window (no free seat and no room under max), and neither has one cooling down after its latest add; with room the seat the plan adds takes the row.", async () => {
-    // every seat working, max reached
+  it("#5158: a pool with a live seat owns its tagged rows whatever its capacity (full, cooling down, or with room for fewer seats than rows): no reminder.", async () => {
+    // every seat working, max reached: the dispatch window has no row, the pool owns it
     const full = world({ max: 1 });
     full.poolSeat("dev.impl-s1", "working");
     const q1 = await full.row(MODEL);
     full.nowMs = T0 + 10_000;
-    expect(full.forkWindow(MODEL, [q1])).toEqual([]);
-    expect(await full.remind()).toEqual(NAMED(q1));
+    expect(full.forkWindow(MODEL, [q1])).toEqual([q1]);
+    expect(await full.remind()).toEqual(LEFT_OUT());
+    // past its window too
+    full.nowMs = T0 + (WINDOW_S + 30) * 1000;
+    expect(full.forkWindow(MODEL, [q1])).toEqual([q1]);
     await full.close();
 
     // room under max, but the cooldown after the latest add (the seat's, 2 h ago) lasts past the row's window
@@ -416,21 +421,84 @@ describe("fork seat pool: the parked-owner reminder and the pool's dispatch wind
     cooling.poolSeat("dev.impl-s1", "working");
     const q2 = await cooling.row(MODEL);
     cooling.nowMs = T0 + 10_000;
-    expect(cooling.forkWindow(MODEL, [q2])).toEqual([]);
+    expect(cooling.forkWindow(MODEL, [q2])).toEqual([q2]);
     await cooling.close();
 
-    // room for one seat under max and no cooldown: the plan adds a seat by the end of the row's window
+    // room for one seat under max: the seat the plan adds takes the older row, and the pool owns the newer one too
     const room = world({ max: 2 });
     room.poolSeat("dev.impl-s1", "working");
     const q3 = await room.row(MODEL);
     room.nowMs = T0 + 10_000;
-    expect(room.forkWindow(MODEL, [q3])).toEqual([q3]);
-    expect(await room.remind()).toEqual(LEFT_OUT());
-    // a second row: the one seat the pool can add takes the older, so only that one is the pool's within its window
     const q4 = await room.row(MODEL);
     room.nowMs = T0 + 20_000;
-    expect(room.forkWindow(MODEL, [q3, q4])).toEqual([q3]);
-    expect(await room.remind()).toEqual(NAMED(q4));
+    expect(room.forkWindow(MODEL, [q3, q4])).toEqual([q3, q4].sort());
+    expect(await room.remind()).toEqual(LEFT_OUT());
+  });
+
+  it("#5158: a busy live seat holds the row only until SEAT_POOL_OWNED_EVALUATIONS evaluations past its window, or one cooldown_s if that is longer.", async () => {
+    expect(SEAT_POOL_OWNED_EVALUATIONS).toBe(5);
+    const evaluations = world({ max: 1 });
+    evaluations.poolSeat("dev.impl-s1", "working");
+    const q = await evaluations.row(MODEL);
+    const ownedFor = (WINDOW_S + 5 * INTERVAL_S) * 1000;
+    evaluations.nowMs = T0 + ownedFor - 1;
+    expect(evaluations.forkWindow(MODEL, [q])).toEqual([q]);
+    evaluations.nowMs = T0 + ownedFor;
+    expect(evaluations.forkWindow(MODEL, [q])).toEqual([]);
+    expect(await evaluations.remind()).toEqual(NAMED(q));
+    await evaluations.close();
+
+    // a 600 s cooldown, longer than 5 evaluations of 30 s: the pool holds the row until it can add again
+    const cooling = world({ max: 1, cooldown_s: 600 });
+    cooling.poolSeat("dev.impl-s1", "working");
+    const r = await cooling.row(MODEL);
+    cooling.nowMs = T0 + (WINDOW_S + 600) * 1000 - 1;
+    expect(cooling.forkWindow(MODEL, [r])).toEqual([r]);
+    cooling.nowMs = T0 + (WINDOW_S + 600) * 1000;
+    expect(cooling.forkWindow(MODEL, [r])).toEqual([]);
+  });
+
+  it("#5158: past its window the row goes back once a seat has been free a whole evaluation, not before: the pool could have moved it and did not.", async () => {
+    const w = world({ max: 2 });
+    w.poolSeat("dev.impl-s1", "working");
+    const s2 = w.poolSeat("dev.impl-s2", "idle");
+    const q = await w.row(MODEL);
+    w.nowMs = T0 + (WINDOW_S + 10) * 1000;
+    // free for 10 s only
+    w.changedAt.set(s2.nodeId, iso(w.nowMs - 10_000));
+    expect(w.forkWindow(MODEL, [q])).toEqual([q]);
+    // free for a whole evaluation
+    w.changedAt.set(s2.nodeId, iso(w.nowMs - INTERVAL_S * 1000));
+    expect(w.forkWindow(MODEL, [q])).toEqual([]);
+    expect(await w.remind()).toEqual(NAMED(q));
+  });
+
+  it("#5158: only a live seat within max that is running and in usage makes the pool the owner.", async () => {
+    // the seat above max doesn't count, the one within it does
+    const two = world({ max: 1 });
+    two.poolSeat("dev.impl-s1", "working");
+    two.poolSeat("dev.impl-s2", "working");
+    const q = await two.row(MODEL);
+    two.nowMs = T0 + 10_000;
+    expect(two.forkWindow(MODEL, [q])).toEqual([q]);
+    await two.close();
+
+    // max 0: every seat is above it
+    const none = world({ max: 0 });
+    none.poolSeat("dev.impl-s1", "working");
+    const r = await none.row(MODEL);
+    none.nowMs = T0 + 10_000;
+    expect(none.forkWindow(MODEL, [r])).toEqual([]);
+    await none.close();
+
+    // the only seat out of provider usage
+    const limited = world({ max: 1 });
+    const s1 = limited.poolSeat("dev.impl-s1", "working");
+    const t = await limited.row(MODEL);
+    limited.nowMs = T0 + 10_000;
+    limited.limited = new Set([s1.session]);
+    expect(limited.forkWindow(MODEL, [t])).toEqual([]);
+    expect(await limited.remind()).toEqual(NAMED(t));
   });
 
   it("A free seat out of provider usage takes no row, and a pool out of usage adds none: no window.", async () => {
@@ -444,27 +512,33 @@ describe("fork seat pool: the parked-owner reminder and the pool's dispatch wind
     expect(await w.remind()).toEqual(NAMED(q));
   });
 
-  it("Under busy_processes, a free seat counts only by a busy read no older than two evaluations that found it not busy; without one it counts as busy.", async () => {
+  it("Under busy_processes, a seat the busy read did not look at counts as busy: the pool owns the row (#5158) inside its window and past it, and a current read that finds the seat free gives it back past the window.", async () => {
     const w = world({ max: 1, dispatch_to_parked: { busy_processes: ["suite-flock"] } });
     const s1 = w.poolSeat("dev.impl-s1", "idle");
     const q = await w.row(MODEL);
     w.nowMs = T0 + 10_000;
 
-    // no busy read yet (a daemon just started): busy, no room, no window
-    expect(w.forkWindow(MODEL, [q])).toEqual([]);
-    // a current read: not busy
+    // no busy read yet (a daemon just started): busy, no room, so no dispatch window, but the live seat owns the row
+    expect(w.forkWindow(MODEL, [q])).toEqual([q]);
+    // a current read: not busy, the plan dispatches it
     w.busyRead = { atMs: w.nowMs - 5_000, busy: new Map([[s1.session, null]]) };
     expect(w.forkWindow(MODEL, [q])).toEqual([q]);
     expect(await w.remind()).toEqual(LEFT_OUT());
-    // a current read that found its suite
+    // a current read that found its suite, an old read and a read that did not look at the seat: owned
     w.busyRead = { atMs: w.nowMs - 5_000, busy: new Map([[s1.session, "suite-flock (pid 9)"]]) };
-    expect(w.forkWindow(MODEL, [q])).toEqual([]);
-    // a read older than two of the job's evaluations
+    expect(w.forkWindow(MODEL, [q])).toEqual([q]);
     w.busyRead = { atMs: w.nowMs - (2 * INTERVAL_S + 1) * 1000, busy: new Map([[s1.session, null]]) };
-    expect(w.forkWindow(MODEL, [q])).toEqual([]);
-    // a read that did not look at the seat
+    expect(w.forkWindow(MODEL, [q])).toEqual([q]);
     w.busyRead = { atMs: w.nowMs - 5_000, busy: new Map() };
+    expect(w.forkWindow(MODEL, [q])).toEqual([q]);
+
+    // past the window: unread stays owned, a current read that finds the seat free (idle for hours) gives it back
+    w.nowMs = T0 + (WINDOW_S + 10) * 1000;
+    w.busyRead = undefined;
+    expect(w.forkWindow(MODEL, [q])).toEqual([q]);
+    w.busyRead = { atMs: w.nowMs - 5_000, busy: new Map([[s1.session, null]]) };
     expect(w.forkWindow(MODEL, [q])).toEqual([]);
+    expect(await w.remind()).toEqual(NAMED(q));
   });
 
   it("The model seat running in an adopted physical session counts as the model: its rows the pool will move are left out of that seat's reminder, sent to either of its names, and the pool moves them.", async () => {
@@ -546,5 +620,58 @@ describe("fork seat pool window with a demand command (pure)", () => {
     expect([...forkSeatPoolDispatchWindow(demandSpec, at({ desired: 1, sampledAt: ago(600) }), 60, NOW_MS, MAX_AGE_MS)]).toEqual([]);
     expect([...forkSeatPoolDispatchWindow(demandSpec, at({ desired: 0, sampledAt: ago(5) }), 60, NOW_MS, MAX_AGE_MS)]).toEqual([]);
     expect([...forkSeatPoolDispatchWindow(demandSpec, at(null), 60, NOW_MS, MAX_AGE_MS)]).toEqual([]);
+  });
+});
+
+// #5158 (T-035450): the rows the pool owns whatever its capacity, pure.
+describe("forkSeatPoolOwnedRows (pure)", () => {
+  const NOW_MS = Date.parse("2026-12-20T12:00:00.000Z");
+  const ago = (seconds: number) => new Date(NOW_MS - seconds * 1000).toISOString();
+  const ownedSpec = (overrides: Record<string, unknown> = {}) => {
+    const parsed = parseSeatPoolSpec({ min: 0, max: 2, cooldown_s: 0, idle_grace_s: 600, dispatch_after_s: 60, dispatch_tag: TAG,
+      cwd_template: "/work/{rig}/{slot}", ...overrides });
+    if (!("spec" in parsed)) throw new Error(parsed.problem.message);
+    return parsed.spec;
+  };
+  const seat = (slotId: number, overrides: Partial<SeatPoolSlotView> = {}): SeatPoolSlotView => ({
+    slotId, logicalId: `dev.impl-s${slotId}`, sessionName: `dev-impl-s${slotId}@r`, nodeId: `node-${slotId}`, phase: "live", adopted: false,
+    nodeExists: true, openRows: 1, heldMessages: 0, idleSince: null, cause: "working", ...overrides,
+  });
+  const st = (slots: SeatPoolSlotView[], pending: SeatPoolState["pending"], overrides: Partial<SeatPoolState> = {}): SeatPoolState => ({
+    model: { rigId: "rig-1", rigName: "r", podNamespace: "dev", memberId: "impl", logicalId: "dev.impl", nodeId: "model", sessionName: MODEL },
+    modelCause: "working", restoring: false, slots, adoptable: [], lastScaleAt: null, demand: null, pending, ...overrides,
+  });
+  const row = (qitemId: string, waitedSeconds = 10, tags = [TAG], destination = MODEL) => ({ qitemId, destination, waitingSince: ago(waitedSeconds), tags });
+  const owned = (sp: SeatPoolSpec, state: SeatPoolState) => [...forkSeatPoolOwnedRows(sp, state, 60, NOW_MS)].sort();
+
+  it("every tagged row to the model with a working live seat; none under drain, restoring or with no model", () => {
+    const rows = [row("q-tagged"), row("q-late", 400), row("q-untagged", 10, ["outra"]), row("q-other", 10, [TAG], "dev-other@r")];
+    expect(owned(ownedSpec(), st([seat(1)], rows))).toEqual(["q-late", "q-tagged"]);
+    expect(owned(ownedSpec({ dispatch_tag: null }), st([seat(1)], rows))).toEqual(["q-late", "q-tagged", "q-untagged"]);
+    expect(owned(ownedSpec({ drain: true }), st([seat(1)], rows))).toEqual([]);
+    expect(owned(ownedSpec(), st([seat(1)], rows, { restoring: true }))).toEqual([]);
+    expect(owned(ownedSpec(), st([seat(1)], rows, { model: null }))).toEqual([]);
+  });
+
+  it("none with no serving seat: a ghost live slot, a stopped or limited seat, a seat being added or draining, one above max", () => {
+    const rows = [row("q-1")];
+    for (const ghost of [
+      seat(1, { nodeId: null, nodeExists: false, cause: "stopped" }),
+      seat(1, { cause: "stopped" }),
+      seat(1, { cause: "usage_limit" }),
+      seat(1, { phase: "adding" }),
+      seat(1, { phase: "draining" }),
+    ]) {
+      expect(owned(ownedSpec(), st([ghost], rows)), `${ghost.phase}/${ghost.cause}`).toEqual([]);
+    }
+    expect(owned(ownedSpec({ max: 0 }), st([seat(1)], rows))).toEqual([]);
+    expect(owned(ownedSpec({ max: 1 }), st([seat(1), seat(2)], rows))).toEqual(["q-1"]);
+  });
+
+  it("past its window, every row goes back once a seat has been free a whole evaluation; one whose wait can't be read is never owned", () => {
+    const free = seat(2, { openRows: 0, idleSince: ago(3600), cause: "idle" });
+    const rows = [row("q-old", 300), row("q-new", 200), row("q-young", 30), { ...row("q-bad"), waitingSince: "not a time" }];
+    expect(owned(ownedSpec(), st([seat(1), free], rows))).toEqual(["q-young"]);
+    expect(owned(ownedSpec(), st([seat(1), { ...free, idleSince: ago(59) }], rows))).toEqual(["q-new", "q-old", "q-young"]);
   });
 });
