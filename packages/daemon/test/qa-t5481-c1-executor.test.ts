@@ -508,6 +508,11 @@ describe("qa T-005481 e-c1: the executor gives a parked slot its 2nd row (C3, C4
     expect(view).not.toHaveProperty("backgroundWork");
     expect(view).not.toHaveProperty("parked");
     const f = h.poolSeat("dev.impl-s2", "idle");
+    // T-035776: the seat put in by hand would leave the pool above max 1, and a free seat the pool retains above max takes
+    // no routine row (DECISAO-pool-acima-do-max, L1). The max follows the seat, so the dispatch reads as before the key.
+    const job = h.jobs.getByIdOrThrow(h.jobId);
+    h.jobs.updateInPlace(h.jobId, JSON.stringify({ policy: "fork-seat-pool", target: { session: MODEL }, context: { ...BASE, max: 2 } }),
+      job.intervalSeconds, job.lastEvaluationAt);
     await h.tickAt(120);
     expect(h.notes(DISPATCHED)).toEqual([{ qitemId: b, from: MODEL, to: f.session }]);
   });
