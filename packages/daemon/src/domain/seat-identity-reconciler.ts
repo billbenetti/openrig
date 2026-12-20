@@ -189,6 +189,12 @@ export interface SeatIdentityReconcilerDeps {
   readPiRunnerState?: (sessionName: string, runtime?: "pi" | "omp") => PiRunnerState | null;
 }
 
+/** openrig#5163 (T-035507): an error of the database (better-sqlite3 gives a `code` like SQLITE_BUSY), as opposed to
+ *  a failure to observe tmux or the process table. */
+function isSqliteError(err: unknown): boolean {
+  return err instanceof Error && "code" in err && typeof err.code === "string" && err.code.startsWith("SQLITE_");
+}
+
 /**
  * OPR.0.4.3.19 — periodic reconciler for the liveness identity verdict (the
  * THIRD axis). Mirrors SeatActivityService.start(): polls every running
@@ -521,33 +527,34 @@ export class SeatIdentityReconciler {
     let runnerProcesses: Promise<RunnerProcessCensus> | undefined;
     const readRunnerProcesses = () => runnerProcesses ??= Promise.resolve().then(() => this.readRunnerCensus());
     for (const seat of seats) {
+      let verdict: Awaited<ReturnType<SeatIdentityReconciler["computeVerdict"]>>;
       try {
-        const verdict = await this.computeVerdict(seat, liveSessions, observedAt, nativeProofs.get(seat.node_id) ?? null, panes, readRunnerProcesses, contradictedNative.has(seat.node_id), nativeProofs.has(seat.node_id));
-        if (generation !== this.generation) return;
-        if (!this.selectionIsCurrent(seat)) continue;
-        // #3895: an unchanged verdict is not rewritten (a WAL append per seat per tick), but only while the stored
-        // observation still orders after every event its readers compare observed_at with; it then counts as accepted.
-        // The fork's T-010230: the write and the revoke are one named slow site.
-        runSyncSiteWhenSlow("seat_identity.persist_verdict", () => {
-          if (!this.unchangedAndCurrent(seat, verdict) && !this.store.upsert(verdict)) return;
-          const observedGrant = observedGrants.get(seat.node_id);
-          if (observedGrant && (verdict.verdict === "pane_missing"
-            || (verdict.verdict === "mismatch" && verdict.reason === "process_identity_mismatch" && observedGrant.shellExitConfirmed))) {
-            grants!.revoke({ grantId: observedGrant.grantId }, "runner_exit_observed");
-          }
-        });
-      } catch {
+        verdict = await this.computeVerdict(seat, liveSessions, observedAt, nativeProofs.get(seat.node_id) ?? null, panes, readRunnerProcesses, contradictedNative.has(seat.node_id), nativeProofs.has(seat.node_id));
+      } catch (err) {
+        // openrig#5163 (T-035507): a database error is not a tmux failure. It goes to reconcileAll, which logs it once
+        // and frees the tick, instead of a false tmux_unavailable or a silent pass over every seat under contention.
+        if (isSqliteError(err)) throw err;
         if (generation !== this.generation) return;
         if (!this.selectionIsCurrent(seat)) continue;
         // A single seat's tmux failure must not crash the loop; record it as
-        // unavailable observation (non-green for Codex).
-        try {
-          this.store.upsert(this.tmuxUnavailableVerdict(seat, this.now().toISOString(), !liveSessions.has(seat.session_name)));
-        } catch {
-          // openrig#5163 (T-035507): a busy database here must not end the loop for the seats after this one; the
-          // next tick records this seat again.
-        }
+        // unavailable observation (non-green for Codex). A write error here goes to reconcileAll too.
+        this.store.upsert(this.tmuxUnavailableVerdict(seat, this.now().toISOString(), !liveSessions.has(seat.session_name)));
+        continue;
       }
+      if (generation !== this.generation) return;
+      if (!this.selectionIsCurrent(seat)) continue;
+      // #3895: an unchanged verdict is not rewritten (a WAL append per seat per tick), but only while the stored
+      // observation still orders after every event its readers compare observed_at with; it then counts as accepted.
+      // The fork's T-010230: the write and the revoke are one named slow site. A write error goes to reconcileAll
+      // (openrig#5163): the tick ends there, before refreshBackgroundEvidence reads a verdict it did not write.
+      runSyncSiteWhenSlow("seat_identity.persist_verdict", () => {
+        if (!this.unchangedAndCurrent(seat, verdict) && !this.store.upsert(verdict)) return;
+        const observedGrant = observedGrants.get(seat.node_id);
+        if (observedGrant && (verdict.verdict === "pane_missing"
+          || (verdict.verdict === "mismatch" && verdict.reason === "process_identity_mismatch" && observedGrant.shellExitConfirmed))) {
+          grants!.revoke({ grantId: observedGrant.grantId }, "runner_exit_observed");
+        }
+      });
     }
     await this.refreshBackgroundEvidence(seats, firstPanes, occupantGenerations, generation, undefined, firstCensus, secondCensus, panes, firstCensusAt);
   }
