@@ -96,7 +96,9 @@ export async function withOperatorBearerRetry<T>(
   const sent = explicit?.trim() || process.env.OPENRIG_AUTH_BEARER_TOKEN?.trim();
   if (!sent) return send(opts.fallback === "terminal" ? terminalAuthHeaders() : {});
   const first = await send({ Authorization: `Bearer ${sent}` });
-  if (first.status !== 401 || !isLocalOperatorTarget(target)) return first;
+  // D9 (v0.8.0 port): only the daemon's own 401 is retried; a sign-in door's (x-openrig-front-door, #4637) is the door
+  // refusing its pass, which the bearer file can't fix: it goes back as it came.
+  if (first.status !== 401 || first.headers?.has("x-openrig-front-door") === true || !isLocalOperatorTarget(target)) return first;
   const current = readOperatorBearerFile();
   if (!current || current === sent) return first;
   return send({ Authorization: `Bearer ${current}` });
