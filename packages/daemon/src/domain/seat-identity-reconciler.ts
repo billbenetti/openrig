@@ -315,6 +315,11 @@ export class SeatIdentityReconciler {
     try {
       await this.reconcileSweep(generation);
       if (generation === this.generation) this.backgroundWorkSnapshot = this.computeBackgroundWorkUnknown();
+    } catch (err) {
+      // openrig#5163 (T-035507): the interval fires this as `void`, so a rejection (an SQLITE_BUSY from another writer
+      // in the process, as the 0.8.0 heartbeat worker is) would be unhandled and end the daemon. One line per tick;
+      // the finally frees the next tick, which sweeps again.
+      console.warn(`[seat-identity] reconcile sweep failed, the next tick retries: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       this.reconciling = false;
     }
@@ -536,7 +541,12 @@ export class SeatIdentityReconciler {
         if (!this.selectionIsCurrent(seat)) continue;
         // A single seat's tmux failure must not crash the loop; record it as
         // unavailable observation (non-green for Codex).
-        this.store.upsert(this.tmuxUnavailableVerdict(seat, this.now().toISOString(), !liveSessions.has(seat.session_name)));
+        try {
+          this.store.upsert(this.tmuxUnavailableVerdict(seat, this.now().toISOString(), !liveSessions.has(seat.session_name)));
+        } catch {
+          // openrig#5163 (T-035507): a busy database here must not end the loop for the seats after this one; the
+          // next tick records this seat again.
+        }
       }
     }
     await this.refreshBackgroundEvidence(seats, firstPanes, occupantGenerations, generation, undefined, firstCensus, secondCensus, panes, firstCensusAt);
