@@ -58,7 +58,9 @@ describe("183_fork_seat_pool_policy_id (T-018881)", () => {
   // T-027576: on v0.7.28 the upstream's migrations run past 183 (to 207), so the 183 no longer sorts last. What it needs is
   // to run after every migration that shapes the jobs it rewrites (the upstream's 178 seat pool and 182 included), and
   // that no migration after it touches `watchdog_jobs` again, so nothing after it can undo the move.
-  it("sorts after the upstream's 178 seat pool and 182, and no migration after it touches watchdog_jobs", () => {
+  // T-035222 (v0.8.0): the upstream's 214 and 224 come after it and only add columns and indexes to `watchdog_jobs`;
+  // none rewrites, moves or rebuilds a row, so the 183's move stands. That is what this pins now.
+  it("sorts after the upstream's 178 seat pool and 182, and no migration after it rewrites watchdog_jobs", () => {
     const names = ALL_MIGRATIONS.map((m) => m.name);
     const at = names.indexOf(forkSeatPoolPolicyIdSchema.name);
     expect(ALL_MIGRATIONS[at]).toBe(forkSeatPoolPolicyIdSchema);
@@ -68,8 +70,10 @@ describe("183_fork_seat_pool_policy_id (T-018881)", () => {
     expect(at).toBeGreaterThan(Math.max(seatPool, blockedOn));
     const before = ALL_MIGRATIONS.slice(0, at).filter((m) => /watchdog_jobs/i.test(m.sql)).map((m) => m.name);
     expect(before.length).toBeGreaterThan(0);
-    const after = ALL_MIGRATIONS.slice(at + 1).filter((m) => /watchdog_jobs/i.test(m.sql)).map((m) => m.name);
-    expect(after).toEqual([]);
+    const after = ALL_MIGRATIONS.slice(at + 1).filter((m) => /watchdog_jobs/i.test(m.sql));
+    expect(after.map((m) => m.name)).toEqual(["214_watchdog_compaction_units.sql", "224_rig_declared_watchdogs.sql"]);
+    const rewrites = /\b(UPDATE\s+watchdog_jobs|DELETE\s+FROM\s+watchdog_jobs|INSERT\s+(OR\s+\w+\s+)?INTO\s+watchdog_jobs|DROP\s+TABLE\s+(IF\s+EXISTS\s+)?watchdog_jobs\b|ALTER\s+TABLE\s+watchdog_jobs\s+RENAME)/i;
+    expect(after.filter((m) => rewrites.test(m.sql)).map((m) => m.name)).toEqual([]);
   });
 
   it("(a) moves a VM pool job to fork-seat-pool in the column and the spec, and the fork's policy is the one that evaluates it", async () => {
