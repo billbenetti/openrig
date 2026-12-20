@@ -3661,6 +3661,11 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   });
   deps.periodicSnapshotScheduler = periodicSnapshotScheduler;
 
+  // The event snapshot kinds are pruned by a drain after the daemon listens (index.ts starts it in the serve callback),
+  // not by the capture; nothing is pruned here, during boot.
+  const { EventSnapshotRetentionScheduler } = await import("./domain/event-snapshot-retention.js");
+  deps.eventSnapshotRetentionScheduler = new EventSnapshotRetentionScheduler({ db, snapshotRepo });
+
   // OPR.0.4.3.21 — daemon event-loop health instrumentation. Constructed once
   // per daemon and wired into deps so `/healthz` can surface wedge evidence
   // (loop lag / last-tick age) and the expensive topology routes are timed.

@@ -451,6 +451,17 @@ async function reviewSelectedHistory(c: Context, retained = false) {
 startupRoutes.get("/:rigId/nodes/:nodeId", c => reviewSelectedHistory(c));
 startupRoutes.get("/:rigId/nodes/:nodeId/original", c => reviewSelectedHistory(c, true));
 
+/** Runs `body` with the snapshot held (holdForRestore), so the event-snapshot drain never deletes it until `body`
+ *  settles. The hold is taken before the first await. */
+async function holdingSnapshot<T>(c: Context, snapshotId: string, body: () => Promise<T>): Promise<T> {
+  const release = dep<SnapshotRepository>(c, "snapshotRepo").holdForRestore(snapshotId);
+  try {
+    return await body();
+  } finally {
+    release();
+  }
+}
+
 async function applySelectedHistory(c: Context, original = false) {
   if (new URL(c.req.url).search) return c.json({ ok: false, code: "invalid_request", message: "Apply takes no query fields." }, 400);
   const body = await c.req.json().catch(() => null);
@@ -466,7 +477,9 @@ async function applySelectedHistory(c: Context, original = false) {
   if (!refs) return c.json({ ok: false, code: "invalid_request", message: "Apply requires action resume, snapshotId, historySessionId and the selected review revision." }, 400);
   const rigId = c.req.param("rigId")!, nodeId = c.req.param("nodeId")!;
   if (original) refs.retained = true;
-  return exclusive(c, nodeId, async () => {
+  // The selected snapshot stays held from the start of the exclusive body until the response: the launch's own hold
+  // ends when it returns, and the checks after it (beforeNative) read the snapshot again.
+  return exclusive(c, nodeId, () => holdingSnapshot(c, refs.snapshotId, async () => {
     let identityIssue: { code: string; detail: string } | null = null;
     const partial = (code: string, message: string) => c.json({ ok: false, partial: true, code, message,
       ...(identityIssue ? { identityEvidence: identityIssue } : {}),
@@ -639,7 +652,7 @@ async function applySelectedHistory(c: Context, original = false) {
       ...(attempted ? { runtimeHome: { attempted, sessionRegistered: !!outcome?.resultSessionId,
         ...(appliedHome ? { putBack: putBack ? { home: putBack.home, revision: putBack.revision } : null, ...(notPutBack ? { notPutBack } : {}) } : {}) } } : {}) };
     return c.json(response, ok ? 200 : 409);
-  });
+  }));
  }
 startupRoutes.post("/:rigId/nodes/:nodeId", c => applySelectedHistory(c));
 startupRoutes.post("/:rigId/nodes/:nodeId/original", c => applySelectedHistory(c, true));
