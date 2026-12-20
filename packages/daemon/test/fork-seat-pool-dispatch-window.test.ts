@@ -449,7 +449,6 @@ describe("fork seat pool: the parked-owner reminder and the pool's dispatch wind
   });
 
   it("#5158: a busy live seat holds the row only until SEAT_POOL_OWNED_EVALUATIONS evaluations past its window, or one cooldown_s if that is longer.", async () => {
-    expect(SEAT_POOL_OWNED_EVALUATIONS).toBe(5);
     const evaluations = world({ max: 1 });
     evaluations.poolSeat("dev.impl-s1", "working");
     const q = await evaluations.row(MODEL);
@@ -469,6 +468,7 @@ describe("fork seat pool: the parked-owner reminder and the pool's dispatch wind
     expect(cooling.forkWindow(MODEL, [r])).toEqual([r]);
     cooling.nowMs = T0 + (WINDOW_S + 600) * 1000;
     expect(cooling.forkWindow(MODEL, [r])).toEqual([]);
+    expect(SEAT_POOL_OWNED_EVALUATIONS).toBe(5);
   });
 
   it("#5158: past its window a free seat the pool left without the row gives nothing back early; the hold bounds the wait.", async () => {
