@@ -89,11 +89,15 @@ export function parkUnbrokenSinceSql(w: string): string {
 }
 
 /** SQL predicate: the wake record aliased `w` is the arm of its row's current park. `source` is the one the reader
- *  selects `w` from (localQueueWakeSource): the latest-arm subquery reads it too. */
-export function currentParkArmSql(w: string, source: string = WAKES_TABLE): string {
+ *  selects `w` from (localQueueWakeSource): the latest-arm subquery reads it too. `db` says whether the schema has the
+ *  park-wake retirements (#4353, migration 208): an arm a deliberate clear retired (`rig queue clear-timer`) is no
+ *  longer the current park's, for every reader of this rule, as the upstream's readers read it (parkWakeNotRetiredSql).
+ *  v0.8.0 port (T-035222): the retirement is part of the one rule, not added by each reader. */
+export function currentParkArmSql(db: Database.Database | undefined, w: string, source: string = WAKES_TABLE): string {
   const a = alias(w);
   return `${a}.phase = 'armed' AND ${latestParkArmSql(a, source)} AND ${parkUnbrokenSinceSql(a)}
-    AND EXISTS (SELECT 1 FROM queue_transitions ${a}_cpa_own WHERE ${a}_cpa_own.transition_id = ${a}.transition_id)`;
+    AND EXISTS (SELECT 1 FROM queue_transitions ${a}_cpa_own WHERE ${a}_cpa_own.transition_id = ${a}.transition_id)
+    ${parkWakeNotRetiredSql(db, a)}`;
 }
 
 export interface CurrentParkArmRow {
@@ -109,7 +113,7 @@ export interface CurrentParkArmRow {
  *  since with none). `source` defaults to localQueueWakeSource(db); a reader that holds it passes it. */
 export function currentParkArm(db: Database.Database, qitemId: string, source: string = localQueueWakeSource(db)): CurrentParkArmRow | undefined {
   const s = wakeSource(source);
-  return db.prepare(`SELECT * FROM ${s} w WHERE w.qitem_id = ? AND ${currentParkArmSql("w", s)}`)
+  return db.prepare(`SELECT * FROM ${s} w WHERE w.qitem_id = ? AND ${currentParkArmSql(db, "w", s)}`)
     .get(qitemId) as CurrentParkArmRow | undefined;
 }
 
@@ -125,7 +129,7 @@ export function liveWatchdogAttachments(
        FROM ${s} w
        JOIN queue_items q ON q.qitem_id = w.qitem_id
       WHERE w.wake_ref = ? AND w.wake_kind = 'watchdog' AND q.state = 'blocked'
-        AND ${currentParkArmSql("w", s)}
+        AND ${currentParkArmSql(db, "w", s)}
         AND NOT EXISTS (
           SELECT 1 FROM ${s} f
            WHERE f.qitem_id = w.qitem_id AND f.phase = 'fired'

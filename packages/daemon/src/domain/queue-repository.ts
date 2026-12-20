@@ -8121,7 +8121,7 @@ export class QueueRepository {
       armed = this.db.prepare(
         `SELECT w.wake_kind, w.wake_ref, t.actor_session, t.ts
            FROM ${wakes} w LEFT JOIN queue_transitions t ON t.transition_id = w.transition_id
-          WHERE w.qitem_id = ? AND ${currentParkArmSql("w", wakes)}`,
+          WHERE w.qitem_id = ? AND ${currentParkArmSql(this.db, "w", wakes)}`,
       ).get(qitemId) as typeof armed;
     } catch {
       armed = undefined; // a database without the wake records: no wake to read

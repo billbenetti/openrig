@@ -1387,7 +1387,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
       const notice = job ? queueWaitNotice(job.spec_yaml) : null;
       if (!notice || now.getTime() - Date.parse(notice.at) <= resolvePickupThresholdMinutes() * 60_000) return null;
       // The row whose current park this wait is (current-park-arm.ts), not merely the latest row ever armed with it.
-      const binding = deps.db.prepare(`SELECT w.qitem_id FROM ${localWakes()} w WHERE w.wake_ref = ? AND ${currentParkArmSql("w", localWakes())}
+      const binding = deps.db.prepare(`SELECT w.qitem_id FROM ${localWakes()} w WHERE w.wake_ref = ? AND ${currentParkArmSql(deps.db, "w", localWakes())}
         ORDER BY w.transition_id DESC LIMIT 1`).get(jobId) as { qitem_id: string } | undefined;
       const row = binding ? indexed(() => deps.queueRepo.getById(binding.qitem_id, { waiting: false })) : null;
       if (!row || row.state !== "blocked" || deps.queueRepo.getParkWakeStatus(row.qitemId)?.ref !== jobId) return null;
@@ -1687,7 +1687,7 @@ export async function runStuckSweep(deps: StuckSweepDeps): Promise<StuckSweepRes
     };
 
     const armedJobOf = (qitemId: string): string | undefined => (deps.db.prepare(
-      `SELECT w.wake_ref FROM ${localWakes()} w WHERE w.qitem_id = ? AND ${currentParkArmSql("w", localWakes())}`,
+      `SELECT w.wake_ref FROM ${localWakes()} w WHERE w.qitem_id = ? AND ${currentParkArmSql(deps.db, "w", localWakes())}`,
     ).get(qitemId) as { wake_ref: string } | undefined)?.wake_ref;
     /** A kind's rule, again, on the row as it is now (read live, without the lent indexes): the candidate it makes now,
      *  with its current route, reason and targets, or null when it no longer holds. */
