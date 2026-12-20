@@ -43,8 +43,12 @@ interface RigSummary {
 
 async function resolveRigId(client: DaemonClient, rigName: string): Promise<string> {
   const res = await client.get<RigSummary[]>("/api/rigs/summary");
+  // T-011538 (fork): a busy daemon answers 503 with { error, message, retryAfterSeconds } instead of the list; its
+  // message and the wait it asks for ride on the upstream's error.
   if (res.status < 200 || res.status >= 300 || !Array.isArray(res.data)) {
-    throw new Error(`Cannot list rigs (HTTP ${res.status}): expected a rig list from /api/rigs/summary.`);
+    const body = res.data as { message?: string; retryAfterSeconds?: number } | null;
+    throw new Error(`Cannot list rigs (HTTP ${res.status}): expected a rig list from /api/rigs/summary.`
+      + `${body?.message ? ` ${body.message}` : ""}${body?.retryAfterSeconds ? `; try again in ${body.retryAfterSeconds} s` : ""}`);
   }
   const matches = res.data.filter((r) => r.name === rigName);
 

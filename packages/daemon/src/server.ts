@@ -303,6 +303,8 @@ export interface AppDeps {
   /** The fleet inventory export to enrolled accounts; made after the app (it reads this daemon's routes), started with the
    *  connector. */
   fleetInventory?: import("./domain/network/fleet-inventory.js").FleetInventoryExporter;
+  /** Applies seat-pool plans outside the watchdog tick; stopped with the scheduler. */
+  seatPoolExecutor?: import("./domain/fork-seat-pool-executor.js").ForkSeatPoolExecutor;
   /** B8 / slice-07 A3 — the model-divergence monitor (effective-vs-pinned, four-channel proclaim). */
   modelDivergenceMonitor?: import("./domain/model-divergence/model-divergence-monitor.js").ModelDivergenceMonitor;
   savedSettingsHealth?: import("./domain/saved-settings-health.js").SavedSettingsHealthSource;
@@ -313,6 +315,8 @@ export interface AppDeps {
   /** Concrete local relay inbound handler (`POST /api/gateway/relay/inbound`). */
   relayInboundHandler?: import("./domain/gateway/relay-inbound.js").RelayInboundHandler;
   periodicSnapshotScheduler?: import("./domain/periodic-snapshot-scheduler.js").PeriodicSnapshotScheduler;
+  /** The drain of the event snapshot kinds (EVENT_SNAPSHOT_KINDS), off the capture path. */
+  eventSnapshotRetentionScheduler?: import("./domain/event-snapshot-retention.js").EventSnapshotRetentionScheduler;
   workflowRuntime?: WorkflowRuntime;
   /**
    * Absolute path to the daemon's bundled built-in workflow-specs

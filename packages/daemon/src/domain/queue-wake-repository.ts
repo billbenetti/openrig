@@ -4,7 +4,7 @@ import { deliveryReachedSeat } from "./watchdog-history-log.js";
 import { isTypedGateBlocker } from "@openrig/work-rules/queue-blocker";
 import { isHumanSeatSessionRef } from "./session-name.js";
 import { loadHumanRegistry, resolveRegisteredHumanAddress } from "./gateway/human-registry.js";
-import { hasParkWakeRetirements, localQueueWakeSource, parkWakeNotRetiredSql, readWithCurrentParkBoundary } from "./current-park-arm.js";
+import { currentParkArm, hasParkWakeRetirements, localQueueWakeSource, parkWakeNotRetiredSql, readWithCurrentParkBoundary } from "./current-park-arm.js";
 import { isoOrNull } from "./watchdog-due.js";
 
 export type ParkWakeKind = "watchdog" | "timer" | "blocker";
@@ -67,7 +67,8 @@ interface WakeRow {
 /** Persistence + live-state projection for transition-bound park wakes. */
 export class QueueWakeRepository {
   private readonly available: boolean;
-  private readonly localWakes: string;
+  /** The local wake records (localQueueWakeSource, #3917), read once per connection; current-park-arm.ts readers take it. */
+  readonly localWakes: string;
   /** One lookup statement for this connection, prepared on first use: history reads call it once per transition, and
    *  compiling it each time dominated their cost. It holds no result; every call reads afresh. */
   private lookup: Database.Statement | undefined;
@@ -139,6 +140,12 @@ export class QueueWakeRepository {
     ).run(input.transitionId, input.qitemId, input.armedTransitionId, input.wakeRef, input.jobEffect);
   }
 
+  /** The latest arm's status, whichever park wrote it, for the mechanisms that run after a row's exit transition is
+   *  appended (retiring a park timer, superseding it on a re-park, the retire inside routeInTransaction): with the
+   *  current-park rule (getCurrentParkStatus) they would find nothing there. Everything that asks "what wakes this
+   *  parked row now", rerouteParked included, reads getCurrentParkStatus. While the row is still blocked, the v0.7.18
+   *  rules hold here too (#3152): an arm the row has left `blocked` since, or a blocker arm that no longer matches the
+   *  row's blocker, doesn't count, and an older park on a live custom queue row reads that row as its blocker. */
   getStatus(qitemId: string): ParkWakeStatus | null {
     if (!this.available) return null;
     let armed = this.db.prepare(
@@ -146,11 +153,37 @@ export class QueueWakeRepository {
         WHERE qitem_id = ? AND phase = 'armed'
         ORDER BY transition_id DESC LIMIT 1`,
     ).get(qitemId) as WakeRow | undefined;
-    const current = this.db.prepare("SELECT state, blocked_on FROM queue_items WHERE qitem_id = ?")
-      .get(qitemId) as { state: string; blocked_on: string | null } | undefined;
+    const current = this.currentBlock(qitemId);
     if (armed && current?.state === "blocked" && (this.db.prepare(
       "SELECT 1 FROM queue_transitions WHERE qitem_id = ? AND transition_id > ? AND state <> 'blocked' LIMIT 1",
     ).get(qitemId, armed.transition_id) || this.retiredSince(qitemId, armed.transition_id))) armed = undefined;
+    return this.statusWithBlocker(qitemId, armed, current);
+  }
+
+  /** T-007715 (the redesign of the openrig#9): the status of the row's CURRENT park's wake (current-park-arm.ts), or
+   *  null when the current park has none: a row parked again with no wake of its own after leaving `blocked` is not
+   *  served by an earlier park's timer or attachment, however live that job still is. The blocker rules of the
+   *  v0.7.18 (#3152) apply as in getStatus. #1933 (v0.8.0): an arm a deliberate clear retired (`rig queue clear-timer`)
+   *  is no longer current, as getStatus reads it. */
+  getCurrentParkStatus(qitemId: string): ParkWakeStatus | null {
+    if (!this.available) return null;
+    let armed = currentParkArm(this.db, qitemId, this.localWakes) ?? undefined;
+    if (armed && this.retiredSince(qitemId, armed.transition_id)) armed = undefined;
+    return this.statusWithBlocker(qitemId, armed, this.currentBlock(qitemId));
+  }
+
+  private currentBlock(qitemId: string): { state: string; blocked_on: string | null } | undefined {
+    return this.db.prepare("SELECT state, blocked_on FROM queue_items WHERE qitem_id = ?")
+      .get(qitemId) as { state: string; blocked_on: string | null } | undefined;
+  }
+
+  /** #3152 (v0.7.18): a blocker arm that no longer matches the blocked row's blocker (or names a typed gate or a
+   *  person) doesn't count; with no arm, an older park on a live custom queue row reads that row as its blocker. */
+  private statusWithBlocker(
+    qitemId: string,
+    armed: WakeRow | undefined,
+    current: { state: string; blocked_on: string | null } | undefined,
+  ): ParkWakeStatus | null {
     if (armed?.wake_kind === "blocker" && current?.state === "blocked"
       && (armed.wake_ref !== current.blocked_on || isTypedGateBlocker(armed.wake_ref) || this.isPersonAddress(armed.wake_ref))) armed = undefined;
     if (!armed) {
@@ -162,6 +195,11 @@ export class QueueWakeRepository {
         || !this.isLive("blocker", current.blocked_on)) return null;
       return { kind: "blocker", ref: current.blocked_on, phase: "armed", live: true, deliveryStatus: null, unconsumed: false };
     }
+    return this.statusOf(armed);
+  }
+
+  private statusOf(armed: WakeRow): ParkWakeStatus {
+    const qitemId = armed.qitem_id;
     const fired = this.db.prepare(
       `SELECT * FROM ${this.localWakes}
         WHERE qitem_id = ? AND phase = 'fired' AND wake_ref = ?
@@ -201,19 +239,10 @@ export class QueueWakeRepository {
    *  job, another target, a one-shot park timer, a blocker, missing history) answers false, leaving today's result. */
   servedByOwnRepeatingReminder(qitemId: string): boolean {
     if (!this.available) return false;
-    const armed = this.db.prepare(
-      `SELECT * FROM ${this.localWakes}
-        WHERE qitem_id = ? AND phase = 'armed'
-        ORDER BY transition_id DESC LIMIT 1`,
-    ).get(qitemId) as WakeRow | undefined;
+    // The current park's arm (current-park-arm.ts): a row that has left `blocked` since an earlier arm and was blocked
+    // again with no wake of its own (a gate or a person) is not served by that earlier park's reminder.
+    const armed = currentParkArm(this.db, qitemId, this.localWakes);
     if (!armed || armed.wake_kind !== "watchdog") return false;
-    // That arm must belong to the current park: a row that has left `blocked` since then and was blocked again with no
-    // wake of its own (a gate or a person) wrote no arm, so the earlier park's reminder isn't serving this one.
-    // Note-only transitions stay `blocked`.
-    const leftSince = this.db.prepare(
-      `SELECT 1 FROM queue_transitions WHERE qitem_id = ? AND transition_id > ? AND state <> 'blocked' LIMIT 1`,
-    ).get(qitemId, armed.transition_id);
-    if (leftSince) return false;
     const job = this.db.prepare(
       `SELECT j.policy, j.spec_yaml, j.state, j.target_session, q.destination_session, q.state AS row_state
          FROM watchdog_jobs j JOIN queue_items q ON q.qitem_id = ?
@@ -384,7 +413,7 @@ export class QueueWakeRepository {
    *  uses this job, including an explicit reattachment to the same job. */
   findCurrentQitemsByGeneratedTimer(jobId: string): Array<{ qitemId: string; state: string }> {
     return this.findQitemsByGeneratedTimer(jobId).filter(row =>
-      row.state === "blocked" && this.getStatus(row.qitemId)?.ref === jobId);
+      row.state === "blocked" && this.getCurrentParkStatus(row.qitemId)?.ref === jobId);
   }
 
   /** An ordinary one-shot park has no later cycle to replace a failed wake.

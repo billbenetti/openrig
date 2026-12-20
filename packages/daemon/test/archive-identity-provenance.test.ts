@@ -50,12 +50,14 @@ describe("archived audit identity — real migration, writer and history readers
     const column = (db.prepare("PRAGMA table_info(queue_transitions_archive)").all() as Array<{name: string; notnull: number}>)
       .find((c) => c.name === "identity_provenance");
     expect(column).toMatchObject({ notnull: 0 });
-    // Existing archive rows keep unknown identity and writer runtime.
+    // Existing archive rows keep unknown identity and writer runtime; 174 adds the gate of a park (T-012748),
+    // and an old row gets none of these values.
     expect(db.prepare("SELECT * FROM queue_transitions_archive").get()).toEqual({
       ...before,
       identity_provenance: null,
       identity_principal: null,
       writer_runtime: null,
+      blocked_on: null,
     });
     migrate(db, ALL_MIGRATIONS);
     expect(new QueueTransitionLog(db).listForQitem("legacy")[0]?.identityProvenance).toBeNull();

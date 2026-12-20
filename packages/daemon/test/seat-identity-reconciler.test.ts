@@ -1494,3 +1494,45 @@ describe("launch-recorded community runner Core process evidence", () => {
     expect(f.grants.standing(replacement!.grantId)).toBe("current");
   });
 });
+
+describe("openrig#5163: a busy database never ends the daemon through the sweep (T-035507)", () => {
+  const databases: Database.Database[] = [];
+  afterEach(() => { vi.restoreAllMocks(); for (const db of databases.splice(0)) db.close(); });
+
+  const busy = () => Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+
+  it("(a) empty listing: the upsert throws SQLITE_BUSY, the sweep resolves with one warning and the next call sweeps again", async () => {
+    const db = createFullTestDb(); databases.push(db);
+    seedSeat(db, { nodeId: "n1", sessionName: "s1@rig", pane: "%1" });
+    const tmux = makeTmux({ sessions: [] });
+    const upsert = vi.spyOn(SeatIdentityStore.prototype, "upsert").mockImplementation(() => { throw busy(); });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const rec = new SeatIdentityReconciler({ db, tmux, now: NOW });
+    await expect(rec.reconcileAll()).resolves.toBeUndefined();
+    expect(upsert).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0]![0])).toMatch(/database is locked/);
+    await expect(rec.reconcileAll()).resolves.toBeUndefined();
+    expect(upsert).toHaveBeenCalledTimes(2);
+  });
+
+  it("(b) normal path: the first verdict upsert throws SQLITE_BUSY with 2 live seats; the tick stops there with one warning, no later upsert and no tmux_unavailable, and the next tick sweeps again", async () => {
+    const db = createFullTestDb(); databases.push(db);
+    seedSeat(db, { nodeId: "n1", sessionName: "s1@rig", pane: "%1" });
+    seedSeat(db, { nodeId: "n2", sessionName: "s2@rig", pane: "%2" });
+    const tmux = makeTmux({ sessions: ["s1@rig", "s2@rig"], panePid: { "%1": 10, "%2": 20 },
+      paneCommand: { "%1": "claude", "%2": "claude" } });
+    const upsert = vi.spyOn(SeatIdentityStore.prototype, "upsert").mockImplementation(() => { throw busy(); });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const rec = new SeatIdentityReconciler({ db, tmux, now: NOW });
+    await expect(rec.reconcileAll()).resolves.toBeUndefined();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0]![0])).toMatch(/database is locked/);
+    // No write after the first failure, and the busy database is never recorded as a tmux failure.
+    expect(upsert).toHaveBeenCalledTimes(1);
+    expect(upsert.mock.calls.map(([v]) => (v as { verdict: string }).verdict)).not.toContain("tmux_unavailable");
+    await expect(rec.reconcileAll()).resolves.toBeUndefined();
+    expect(upsert).toHaveBeenCalledTimes(2);
+    expect(warn).toHaveBeenCalledTimes(2);
+  });
+});

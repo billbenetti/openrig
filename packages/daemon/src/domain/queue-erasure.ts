@@ -298,9 +298,6 @@ class Statements {
   count(sql: string, params: Record<string, unknown>): number {
     return (this.get(sql).get(params) as { n: number }).n;
   }
-  hasColumn(table: string, column: string): boolean {
-    return (this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).some((c) => c.name === column);
-  }
   /** The reply-link note condition for a transition table of this database (#4345). */
   replyLinkedNote(table: string): string {
     return replyLinkedNoteSqlFor(this.db, table, table);
@@ -309,6 +306,16 @@ class Statements {
   hasTable(name: string): boolean {
     this.tables ??= tableNames(this.db);
     return this.tables.has(name);
+  }
+  private columns = new Map<string, Set<string>>();
+  /** Whether a table has a column (read once per table): a column a later migration added may be absent. */
+  hasColumn(table: string, column: string): boolean {
+    let names = this.columns.get(table);
+    if (!names) {
+      names = new Set((this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((c) => c.name));
+      this.columns.set(table, names);
+    }
+    return names.has(column);
   }
 }
 
@@ -419,7 +426,9 @@ function scrubRows(st: Statements, ids: string[], nowIso: string): void {
       WHERE qitem_id IN ${IDS} AND transition_id NOT IN (SELECT value FROM json_each(@keep))`)
       .run({ ...params, keep: JSON.stringify(records.map((row) => row.k)) });
     for (const row of records) st.get(`UPDATE ${table} SET transition_note = @note WHERE transition_id = @k`).run({ k: row.k, note: row.note });
-    st.get(`UPDATE ${table} SET identity_principal = NULL WHERE qitem_id IN ${IDS}`).run(params);
+    // T-012748 (fork): the gate of each park (migration 174) goes with the row's blocked_on.
+    const gate = st.hasColumn(table, "blocked_on") ? ", blocked_on = NULL" : "";
+    st.get(`UPDATE ${table} SET identity_principal = NULL${gate} WHERE qitem_id IN ${IDS}`).run(params);
   }
   st.get(`UPDATE mission_control_actions SET before_state_json = NULL, after_state_json = NULL, reason = NULL,
       annotation = NULL, notify_result = NULL, audit_notes_json = NULL WHERE qitem_id IN ${IDS}`).run(params);

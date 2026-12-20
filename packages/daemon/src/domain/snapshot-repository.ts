@@ -85,6 +85,76 @@ const PERIODIC_KIND: ReadonlySet<string> = new Set(["auto-periodic"]);
  *  newest-first search skips these instead of reading and decoding them again on every call. */
 const notRestoreUsable = new WeakMap<Database.Database, Set<string>>();
 
+/** Per database: the snapshot ids an in-flight restore or launch names, with how many attempts hold each. Every
+ *  repository on the same database sees them, so the event-snapshot drain never deletes them whichever instance holds.
+ *  A count, not a set: a re-entry through the delivery guard holds the same id again, and its release must not drop
+ *  the outer attempt's hold. */
+const heldForRestoreByDb = new WeakMap<Database.Database, Map<string, number>>();
+
+/** How a snapshot's stored data decodes: it decodes, it fails with a SyntaxError (the restore-usable check reads it as
+ *  unusable), or it fails otherwise (the upstream prune's usable check rethrows that). */
+type EventRetentionDecode = "ok" | "syntax" | "error";
+
+/** Condition 3 of the comeback selection for one intended node, from the occupant map the snapshot recorded:
+ *  `resolved` (one active occupant), `conflict` (a recorded ambiguity with 2+ candidates running at capture: the search
+ *  stops there), `fail` (the search goes on), `throw` (the upstream selection throws, so its prune keeps everything). */
+type EventRetentionOccupant = "resolved" | "conflict" | "fail" | "throw";
+
+/** What the event-snapshot drain remembers of one row between ticks: only what depends on the row's own bytes, which a
+ *  saved snapshot never rewrites. Nothing of the live state (the sessions table, the nodes, the pool) is kept. */
+interface EventRetentionEntry {
+  rigId: string;
+  kind: string;
+  createdAt: string;
+  rowid: number;
+  decode: EventRetentionDecode;
+  /** isRestoreUsableSnapshotData (structural only). */
+  usable: boolean;
+  /** Every (id, logicalId) of resolveSnapshotRestoreTopology(data).intendedNodes, in its order (usable rows only). */
+  intendedNodes: Array<{ id: string; logicalId: string }>;
+  /** The topology read threw (usable rows only): the upstream selection and its needed-set read throw on this row. */
+  topologyThrows: boolean;
+  /** Condition 3 for each intended node id (usable rows only). */
+  occupants: Record<string, EventRetentionOccupant>;
+}
+
+/** Per database and rig: the drain's memory, by snapshot id. Each row is decoded once while it lives in the table. */
+const eventRetentionMemoryByDb = new WeakMap<Database.Database, Map<string, Map<string, EventRetentionEntry>>>();
+
+/** A row of the rig as the drain lists it, newest first (`created_at DESC, rowid DESC`, the upstream order). */
+interface EventRetentionListedRow { id: string; kind: string; created_at: string; rowid: number }
+
+/** Options of the drain's two steps. `decode` and `deleteIds` are injectable for the cost tests. */
+export interface EventRetentionReadOptions {
+  /** Milliseconds a read step may spend; it always decodes at least one row. */
+  budgetMs: number;
+  now: () => number;
+  decode?: (json: string) => SnapshotData;
+}
+export interface EventRetentionDecideOptions {
+  keep: number;
+  /** At most this many ids are deleted in one decision step. */
+  batchSize: number;
+  deleteIds?: (db: Database.Database, ids: readonly string[]) => number;
+}
+export type EventRetentionDecision =
+  /** A row of the rig isn't in the memory yet: nothing is decided or deleted. */
+  | { complete: false; deleted: 0 }
+  /** `undecidable`: the upstream policy would keep everything (an unreadable attempt basis, a selection that throws). */
+  | { complete: true; deleted: number; deletedIds: string[]; remaining: number; undecidable: boolean };
+
+/** Operator off-switch without a rebuild: `OPENRIG_EVENT_SNAPSHOT_RETENTION=off` (or `0`/`false`) keeps the drain of
+ *  the event kinds from starting, the same parser as the fork's auto-rehydrate switch. */
+export function eventSnapshotRetentionEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const value = env.OPENRIG_EVENT_SNAPSHOT_RETENTION?.trim().toLowerCase();
+  return value !== "off" && value !== "0" && value !== "false";
+}
+
+function deleteSnapshotIds(db: Database.Database, ids: readonly string[]): number {
+  return ids.length === 0 ? 0
+    : db.prepare("DELETE FROM snapshots WHERE id IN (SELECT value FROM json_each(?))").run(JSON.stringify(ids)).changes;
+}
+
 export class SnapshotRepository {
   readonly db: Database.Database;
 
@@ -429,6 +499,137 @@ export class SnapshotRepository {
     return needed;
   }
 
+  /** Hold a snapshot for an in-flight restore or launch: the event-snapshot drain never deletes it until the returned
+   *  function runs (idempotent). Holds count, so the id stays held until the last attempt that holds it returns. */
+  holdForRestore(snapshotId: string): () => void {
+    let held = heldForRestoreByDb.get(this.db);
+    if (!held) {
+      held = new Map();
+      heldForRestoreByDb.set(this.db, held);
+    }
+    const map = held;
+    map.set(snapshotId, (map.get(snapshotId) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const left = (map.get(snapshotId) ?? 1) - 1;
+      if (left <= 0) map.delete(snapshotId);
+      else map.set(snapshotId, left);
+    };
+  }
+
+  /** Whether an in-flight restore or launch holds this snapshot (`holdForRestore`). */
+  isHeldForRestore(snapshotId: string): boolean {
+    return (heldForRestoreByDb.get(this.db)?.get(snapshotId) ?? 0) > 0;
+  }
+
+  /** The drain's read step: decodes rows of the rig not yet in its memory, newest first, until `budgetMs` is spent
+   *  (at least one row per step). Returns how many it decoded and whether every row of the rig is now in the memory. */
+  readEventRetentionRows(rigId: string, opts: EventRetentionReadOptions): { read: number; complete: boolean } {
+    const memory = this.eventRetentionMemory(rigId);
+    const decode = opts.decode ?? decodeStoredSnapshotData;
+    const missing = this.listEventRetentionRows(rigId).filter((row) => !memory.has(row.id));
+    const dataOf = this.db.prepare("SELECT data FROM snapshots WHERE id = ?");
+    const start = opts.now();
+    let read = 0;
+    let left = missing.length;
+    for (const row of missing) {
+      if (read > 0 && opts.now() - start >= opts.budgetMs) break;
+      left--;
+      const stored = dataOf.get(row.id) as { data: string } | undefined;
+      if (!stored) continue; // removed since the listing: nothing to remember
+      memory.set(row.id, eventRetentionEntry(rigId, row, stored.data, decode));
+      read++;
+    }
+    return { read, complete: left === 0 };
+  }
+
+  /** The drain's decision step for one (rig, event kind), in one synchronous step: it reads the rig's rows (and drops
+   *  from the memory the ones that are gone), the live attempt bases, the nodes that exist and the holds; decides from
+   *  the memory exactly what `pruneSnapshotsByKindKeepingUsable` would delete in the same state, less the held ids; and
+   *  deletes at most `batchSize` of them, oldest first. It decodes nothing: with a row of the rig not in the memory, it
+   *  decides nothing. The rest is left to the next decision step, which reads everything again. */
+  decideEventRetention(rigId: string, kind: string, opts: EventRetentionDecideOptions): EventRetentionDecision {
+    const memory = this.eventRetentionMemory(rigId);
+    const rows = this.listEventRetentionRows(rigId);
+    const present = new Set(rows.map((row) => row.id));
+    for (const id of memory.keys()) if (!present.has(id)) memory.delete(id);
+    if (rows.some((row) => !memory.has(row.id))) return { complete: false, deleted: 0 };
+    const entries = rows.map((row) => ({ id: row.id, kind: row.kind, entry: memory.get(row.id)! }));
+    const doomed = eventRetentionDoomed(entries, kind, opts.keep);
+    if (doomed === null) return { complete: true, deleted: 0, deletedIds: [], remaining: 0, undecidable: true };
+    if (doomed.length === 0) return { complete: true, deleted: 0, deletedIds: [], remaining: 0, undecidable: false };
+    const needed = this.eventRetentionStillNeeded(entries, doomed);
+    if (needed === null) return { complete: true, deleted: 0, deletedIds: [], remaining: 0, undecidable: true };
+    const deletable = doomed.filter((id) => !needed.has(id) && !this.isHeldForRestore(id));
+    // Oldest first: `deletable` is newest first.
+    const batch = deletable.slice(Math.max(0, deletable.length - Math.max(1, opts.batchSize))).reverse();
+    const deleted = batch.length === 0 ? 0 : (opts.deleteIds ?? deleteSnapshotIds)(this.db, batch);
+    for (const id of batch) memory.delete(id);
+    return { complete: true, deleted, deletedIds: batch, remaining: deletable.length - batch.length, undecidable: false };
+  }
+
+  /** The rigs the drain passes over: the ones in the `rigs` table. A removed rig's snapshots stay, as in the upstream,
+   *  where only a capture (which needs the rig) pruned them. */
+  listRigIdsForEventRetention(): string[] {
+    return (this.db.prepare("SELECT id FROM rigs ORDER BY id").all() as Array<{ id: string }>).map((row) => row.id);
+  }
+
+  private listEventRetentionRows(rigId: string): EventRetentionListedRow[] {
+    return this.db.prepare("SELECT id, kind, created_at, rowid FROM snapshots WHERE rig_id = ? ORDER BY created_at DESC, rowid DESC")
+      .all(rigId) as EventRetentionListedRow[];
+  }
+
+  private eventRetentionMemory(rigId: string): Map<string, EventRetentionEntry> {
+    let byRig = eventRetentionMemoryByDb.get(this.db);
+    if (!byRig) eventRetentionMemoryByDb.set(this.db, byRig = new Map());
+    let memory = byRig.get(rigId);
+    if (!memory) byRig.set(rigId, memory = new Map());
+    return memory;
+  }
+
+  /** `snapshotsStillNeeded` read from the memory: the same attempt bases, nodes and comeback stops, without decoding. */
+  private eventRetentionStillNeeded(entries: readonly EventRetentionRow[], doomed: readonly string[]): Set<string> | null {
+    const doomedIds = new Set(doomed);
+    const needed = new Set<string>();
+    const byId = new Map(entries.map((row) => [row.id, row]));
+    try {
+      const hasSlots = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'seat_pool_slots'").get() !== undefined;
+      if (hasSlots) {
+        const bases = this.db.prepare(
+          "SELECT attempt_basis FROM seat_pool_slots WHERE attempt_state IN ('reserved', 'issued') AND attempt_basis IS NOT NULL",
+        ).all() as Array<{ attempt_basis: string }>;
+        for (const { attempt_basis } of bases) {
+          const basis = JSON.parse(attempt_basis) as { snapshotId?: unknown } | null;
+          if (basis && typeof basis.snapshotId === "string" && doomedIds.has(basis.snapshotId)) needed.add(basis.snapshotId);
+        }
+      }
+      const nodes = new Map<string, { nodeId: string; logicalId: string }>();
+      for (const id of doomed) {
+        const row = byId.get(id);
+        if (!row || row.entry.decode !== "ok" || !row.entry.usable) continue;
+        if (row.entry.topologyThrows) throw new Error(`snapshot ${id}: topology unreadable`);
+        for (const node of row.entry.intendedNodes) {
+          nodes.set(`${node.id}\u0000${node.logicalId}`, { nodeId: node.id, logicalId: node.logicalId });
+        }
+      }
+      const nodeExists = this.db.prepare("SELECT 1 FROM nodes WHERE id = ?");
+      const keepStop = (stop: EventRetentionRow | null): EventRetentionRow | null => {
+        if (stop && doomedIds.has(stop.id)) needed.add(stop.id);
+        return stop;
+      };
+      for (const { nodeId, logicalId } of nodes.values()) {
+        if (!nodeExists.get(nodeId)) continue;
+        const stop = keepStop(eventRetentionComebackStop(entries, nodeId, logicalId));
+        if (stop && PERIODIC_KIND.has(stop.kind)) keepStop(eventRetentionComebackStop(entries, nodeId, logicalId, PERIODIC_KIND));
+      }
+    } catch {
+      return null;
+    }
+    return needed;
+  }
+
   private rowById(id: string): SnapshotRow | undefined {
     return this.db.prepare("SELECT * FROM snapshots WHERE id = ?").get(id) as SnapshotRow | undefined;
   }
@@ -455,6 +656,86 @@ export class SnapshotRepository {
       createdAt: row.created_at,
     };
   }
+}
+
+/** A listed row of the rig with what the drain remembers of it. */
+interface EventRetentionRow { id: string; kind: string; entry: EventRetentionEntry }
+
+/** What the drain remembers of one row, from its bytes alone (see EventRetentionEntry). */
+function eventRetentionEntry(rigId: string, row: EventRetentionListedRow, json: string,
+  decode: (json: string) => SnapshotData): EventRetentionEntry {
+  const base = { rigId, kind: row.kind, createdAt: row.created_at, rowid: row.rowid, usable: false, topologyThrows: false,
+    intendedNodes: [] as EventRetentionEntry["intendedNodes"], occupants: {} as EventRetentionEntry["occupants"] };
+  let data: SnapshotData;
+  try {
+    data = decode(json);
+  } catch (err) {
+    return { ...base, decode: err instanceof SyntaxError ? "syntax" : "error" };
+  }
+  if (!isRestoreUsableSnapshotData(data)) return { ...base, decode: "ok" };
+  let intendedNodes: EventRetentionEntry["intendedNodes"];
+  try {
+    intendedNodes = resolveSnapshotRestoreTopology(data).intendedNodes.map((node) => ({ id: node.id, logicalId: node.logicalId }));
+  } catch {
+    // The upstream selection and its needed-set read throw here, so its prune keeps everything (see the decision).
+    return { ...base, decode: "ok", usable: true, topologyThrows: true };
+  }
+  const occupants: EventRetentionEntry["occupants"] = {};
+  for (const node of intendedNodes) {
+    try {
+      const occupant = resolveActiveSnapshotSession(data, node.id);
+      if (occupant.kind === "resolved") { occupants[node.id] = "resolved"; continue; }
+      const recorded = data.activeOccupantsByNode?.[node.id];
+      occupants[node.id] = recorded?.kind === "ambiguous"
+        && recorded.candidateIds.filter((cid) => data.sessions.some((s) => s.id === cid && s.nodeId === node.id && s.status === "running")).length >= 2
+        ? "conflict" : "fail";
+    } catch {
+      occupants[node.id] = "throw";
+    }
+  }
+  return { ...base, decode: "ok", usable: true, intendedNodes, occupants };
+}
+
+/** The ids of `kind` that pruneSnapshotsByKindKeepingUsable would consider deleting (before its needed set), from the
+ *  memory, newest first; null when its usable check would throw (it then deletes nothing). */
+function eventRetentionDoomed(rows: readonly EventRetentionRow[], kind: string, keepCount: number): string[] | null {
+  const effectiveKeep = Math.max(1, keepCount);
+  const ids = rows.filter((row) => row.kind === kind);
+  if (ids.length <= effectiveKeep) return [];
+  // The upstream reads usability through restoreUsableRow, which rethrows a decode error that isn't a SyntaxError.
+  const usable = (row: EventRetentionRow): boolean => {
+    if (row.entry.decode === "error") throw new Error(`snapshot ${row.id}: stored data failed to decode`);
+    return row.entry.decode === "ok" && row.entry.usable;
+  };
+  try {
+    const keep = new Set(ids.slice(0, effectiveKeep).map((row) => row.id));
+    if (!ids.slice(0, effectiveKeep).some(usable)) {
+      const older = ids.slice(effectiveKeep).find(usable);
+      if (older) keep.add(older.id);
+    }
+    return ids.filter((row) => !keep.has(row.id)).map((row) => row.id);
+  } catch {
+    return null;
+  }
+}
+
+/** The private comeback variant: selectComebackSnapshot's stop (the chosen row, or the recorded conflict) for one node,
+ *  read from the memory over every row of the rig, newest first, with the same `skipKinds`. Throws where the upstream
+ *  selection throws. */
+function eventRetentionComebackStop(rows: readonly EventRetentionRow[], nodeId: string, logicalId: string,
+  skipKinds?: ReadonlySet<string>): EventRetentionRow | null {
+  for (const row of rows) {
+    if (skipKinds?.has(row.kind)) continue;
+    const entry = row.entry;
+    if (entry.decode !== "ok" || !entry.usable) continue; // condition 1
+    if (entry.topologyThrows) throw new Error(`snapshot ${row.id}: topology unreadable`);
+    if (!entry.intendedNodes.some((node) => node.id === nodeId && node.logicalId === logicalId)) continue; // condition 2
+    const occupant = entry.occupants[nodeId];
+    if (occupant === "throw") throw new Error(`snapshot ${row.id}: occupant of ${nodeId} unreadable`);
+    if (occupant === "resolved" || occupant === "conflict") return row;
+    // condition 3 failed: the search goes on
+  }
+  return null;
 }
 
 /** Read historical selection provenance without rewriting saved snapshots or

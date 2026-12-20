@@ -30,6 +30,7 @@ import { removeParentSessionEnv } from "./domain/parent-session-env.js";
 import { exposureLogLine, resolveBindPlan } from "./domain/bind-plan.js";
 import { getSelfHostId, getSelfHostIdSource } from "./domain/hosts/fanout-contract.js";
 import { runQueueRetentionSweep, RETENTION_DEFAULTS } from "./domain/queue-retention.js";
+import { EVENT_SNAPSHOT_RETENTION_INTERVAL_MS, eventSnapshotRetentionEnabled } from "./domain/event-snapshot-retention.js";
 import { answerOpenQueueWaits } from "./domain/queue-read-wait.js";
 import {
   createStuckSweepStatus,
@@ -58,6 +59,8 @@ import { startSeatPollers } from "./domain/seat-activity-service.js";
 import { startIdentityReconciler } from "./domain/seat-identity-reconciler.js";
 import { vendoredCorePluginDir } from "./domain/claude-core-plugin-env.js";
 import { followPollIntervals } from "./domain/live-poll-intervals.js";
+import { startLongGcObserver } from "./domain/sync-site-wrap.js";
+import { closeReadOffLoop } from "./domain/read-off-loop.js";
 import {
   ensureOpenRigInstance,
   formatInstanceInitializationConflicts,
@@ -136,6 +139,25 @@ export function startPeriodicSnapshotScheduler(deps: {
   const retentionKeep = settingsStore ? (settingsStore.resolveOne("snapshots.periodic.retention_keep").value as number) : 10;
   deps.periodicSnapshotScheduler.start(intervalS * 1000, retentionKeep);
   deps.psProjectionService.setPeriodicSnapshotState(true, intervalS);
+}
+
+/** Starts the drain of the event snapshot kinds after the daemon listens: one tick per interval, the first one an
+ *  interval after the start (never synchronously at boot). `OPENRIG_EVENT_SNAPSHOT_RETENTION=off` (or `0`/`false`)
+ *  keeps it stopped. Returns whether it started. */
+export function startEventSnapshotRetentionScheduler(deps: {
+  eventSnapshotRetentionScheduler?: { start(intervalMs: number): void };
+}, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (!deps.eventSnapshotRetentionScheduler || !eventSnapshotRetentionEnabled(env)) return false;
+  deps.eventSnapshotRetentionScheduler.start(EVENT_SNAPSHOT_RETENTION_INTERVAL_MS);
+  return true;
+}
+
+/** The shutdown phase of that drain: it resolves once the tick in flight has returned (`stop()`), so the daemon deletes
+ *  no snapshot after it. */
+export function eventSnapshotRetentionShutdownPhase(deps: {
+  eventSnapshotRetentionScheduler?: { stop(): Promise<void> };
+}): [string, () => Promise<void> | undefined] {
+  return ["event-snapshot-retention", () => deps.eventSnapshotRetentionScheduler?.stop()];
 }
 
 /** OPR.0.4.6.FS-1 W2 — start the queue-retention maintenance sweep (arch D3): a
@@ -749,6 +771,8 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
   // recovery starts once both are up, whichever comes last.
   let windowsControlPublished = false;
   let retentionTimer: ReturnType<typeof setInterval> | null = null;
+  // T-010230: the long GCs named in the slow-operation log (the WAL checkpoint stays with the upstream's, #3958)
+  const stopLongGcObserver = deps.slowOpRecorder ? startLongGcObserver() : undefined;
   let stuckSweepTimer: { stop(): void } | null = null;
   let pollIntervals: { stop(): void } | null = null;
   let wakeLadderScheduler: WakeLadderScheduler | null = null;
@@ -832,6 +856,8 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
           identity: deps.seatIdentityReconciler ? [deps.seatIdentityReconciler] : [],
         });
         startPeriodicSnapshotScheduler(deps);
+        // The drain of the event snapshot kinds, post-bind, in bounded steps.
+        startEventSnapshotRetentionScheduler(deps);
         // OPR.0.4.6.FS-1 W2 — boot sweep + daily retention tick (bounded,
         // yields between batches; a sweep failure is logged, never fatal).
         retentionTimer = startQueueRetentionScheduler(deps);
@@ -904,7 +930,10 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["proof-source-watch", () => deps.proofSourceWatch?.close()],
       ["health-diagnosis", () => deps.healthDiagnosis?.stop()],
       ["saved-settings-health", () => deps.savedSettingsHealth?.stopPolling()],
-      ["watchdog", () => deps.watchdogScheduler?.stop()],
+      ["watchdog", async () => {
+        await deps.watchdogScheduler?.stop();
+        await deps.seatPoolExecutor?.stop();
+      }],
       ["seat-reaper", async () => { deps.seatReaper?.stop(); await deps.seatReaper?.drain(); }],
       ["terminal-reachability", () => deps.terminalReachability?.stop()],
       ["network-connector", () => Promise.all([deps.networkConnector?.stop(), deps.fleetInventory?.stop()])],
@@ -916,9 +945,14 @@ export async function startServer(port?: number, options: { asEntry?: boolean } 
       ["seat-structural-activity", () => deps.seatStructuralActivityService?.stop()],
       ["seat-identity", () => deps.seatIdentityReconciler?.stop()],
       ["periodic-snapshot", () => deps.periodicSnapshotScheduler?.stop()],
+      eventSnapshotRetentionShutdownPhase(deps),
       ["gateway", () => deps.gatewaySubsystem?.stop()],
+      // T-010440: the read worker goes before the wake ladder waits for its tick: a read stuck on the worker ends now
+      // (a request fails as a 503, T-011538; the tick reads synchronously), instead of holding the shutdown for the
+      // job's deadline, and no worker starts again.
+      ["read-worker", () => closeReadOffLoop()],
       ["wake-ladder", () => wakeLadderScheduler?.stop()],
-      ["event-loop-monitor", () => eventLoopMonitor.stop()],
+      ["event-loop-monitor", () => { eventLoopMonitor.stop(); stopLongGcObserver?.(); }],
       ["host-cpu-sampler", () => deps.hostResources?.stop()],
       // Before the connections close: an open queue wait (rig queue wait, a read's waitSeconds) holds its request for up to
       // 50 s, so it answers now with what's there, and its caller gets an answer rather than a cut connection.

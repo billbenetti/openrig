@@ -367,6 +367,25 @@ function dropEarlyCatalogRejections(warnings: string[] | undefined, early: strin
   for (const note of early) { const at = warnings.indexOf(note); if (at >= 0) warnings.splice(at, 1); }
 }
 
+type LaunchNodeTargetsOptions = {
+  adapters?: Record<string, import("./runtime-adapter.js").RuntimeAdapter>;
+  fsOps?: { exists(path: string): boolean };
+  holdReason?: string;
+  snapshotId?: string;
+  keepPane?: boolean;
+  keepClaudeLaunch?: boolean;
+  keepEffort?: string;
+  keepModel?: string;
+  onLaunchEffort?: (selected: LaunchEffortSelection) => void;
+  selectedHistory?: SelectedRestoreHistory;
+  requireCurrentOccupant?: boolean;
+  namedAgent?: boolean;
+  keepAlive?: boolean | { shouldContinue?: () => boolean };
+  emptyShellPane?: string;
+  onSessionLaunched?: (nodeId: string, sessionId: string) => void;
+  nonTargetMode: "unchanged" | "detach_and_hold";
+};
+
 export class RestoreOrchestrator {
   readonly db: Database.Database;
   private activeRestores = new Set<string>();
@@ -464,7 +483,19 @@ export class RestoreOrchestrator {
     return false;
   }
 
-  async restore(snapshotId: string, opts?: {
+  /** Holds the snapshot (holdForRestore) from the call until the restore returns, through every lease wait and a
+   *  re-entry through the delivery guard (which holds it again), so the event-snapshot drain never deletes the row this
+   *  restore reads again by id. */
+  async restore(snapshotId: string, opts?: Parameters<RestoreOrchestrator["restoreHeld"]>[1]): Promise<RestoreOutcome> {
+    const release = this.snapshotRepo.holdForRestore(snapshotId);
+    try {
+      return await this.restoreHeld(snapshotId, opts);
+    } finally {
+      release();
+    }
+  }
+
+  private async restoreHeld(snapshotId: string, opts?: {
     adapters?: Record<string, import("./runtime-adapter.js").RuntimeAdapter>;
     fsOps?: { exists(path: string): boolean };
     /**
@@ -1011,24 +1042,20 @@ export class RestoreOrchestrator {
       nonTargetEffects: { mode: "unchanged", reason: null, affected: [] } };
   }
 
-  private async launchNodeTargets(rigId: string, logicalIds: string[], opts: {
-    adapters?: Record<string, import("./runtime-adapter.js").RuntimeAdapter>;
-    fsOps?: { exists(path: string): boolean };
-    holdReason?: string;
-    snapshotId?: string;
-    keepPane?: boolean;
-    keepClaudeLaunch?: boolean;
-    keepEffort?: string;
-    keepModel?: string;
-    onLaunchEffort?: (selected: LaunchEffortSelection) => void;
-    selectedHistory?: SelectedRestoreHistory;
-    requireCurrentOccupant?: boolean;
-    namedAgent?: boolean;
-    keepAlive?: boolean | { shouldContinue?: () => boolean };
-    emptyShellPane?: string;
-    onSessionLaunched?: (nodeId: string, sessionId: string) => void;
-    nonTargetMode: "unchanged" | "detach_and_hold";
-  }): Promise<NarrowLaunchResult> {
+  /** Holds the explicit `opts.snapshotId` from the call, and the snapshot the launch selects when it's another, until the
+   *  launch returns (through the lease wait and the re-entry, which reads it again), so the event-snapshot drain never
+   *  deletes it under the launch. */
+  private async launchNodeTargets(rigId: string, logicalIds: string[], opts: LaunchNodeTargetsOptions): Promise<NarrowLaunchResult> {
+    const releases = opts.snapshotId ? [this.snapshotRepo.holdForRestore(opts.snapshotId)] : [];
+    try {
+      return await this.launchNodeTargetsHeld(rigId, logicalIds, opts, releases);
+    } finally {
+      for (const release of releases) release();
+    }
+  }
+
+  private async launchNodeTargetsHeld(rigId: string, logicalIds: string[], opts: LaunchNodeTargetsOptions,
+    releases: Array<() => void>): Promise<NarrowLaunchResult> {
     const rig = this.rigRepo.getRig(rigId);
     if (!rig) return { ok: false, code: "rig_not_found", message: `Rig ${rigId} not found` };
 
@@ -1044,6 +1071,7 @@ export class RestoreOrchestrator {
     }
     if (!selected.ok) return selected;
     const { snapshot, selection: snapshotSelection } = selected;
+    if (snapshot.id !== opts.snapshotId) releases.push(this.snapshotRepo.holdForRestore(snapshot.id));
     const resumePeriodicCarry = opts.namedAgent === true && carriesDownSeatResumeSources(snapshot.kind)
       && snapshotSelection.mode === "automatic";
     // An explicit relaunch of a seat returns to its current conversation even when the automatic snapshot predates it.

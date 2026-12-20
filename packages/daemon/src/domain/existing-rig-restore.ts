@@ -130,6 +130,10 @@ type AutomaticRestore = {
   launched: Map<string, string>;
   hasSession?: (sessionName: string) => Promise<boolean>;
   probeSession?: (sessionName: string) => Promise<SessionProbe>;
+  /** Releases the hold on `snapshotId` (holdForRestore): the join and the explicit overrides read it again by id while
+   *  this entry lives, so the event-snapshot drain must not delete it. Released when a newer attempt of the rig replaces
+   *  this entry, or when the attempt rejects. */
+  releaseSnapshot?: () => void;
 };
 const automaticRestores = new WeakMap<object, Map<string, AutomaticRestore>>();
 
@@ -402,7 +406,11 @@ export function restoreExistingRigUnattended(
     if (!choice.ok) return { ok: false, choice };
     const run = runExistingRigRestore(deps, choice, {
       exists, automatic: true, interrupted,
-      onSnapshot: (id) => { entry.snapshotId = id; },
+      onSnapshot: (id) => {
+        entry.releaseSnapshot?.();
+        entry.snapshotId = id;
+        entry.releaseSnapshot = deps.snapshotRepo.holdForRestore(id);
+      },
       onSessionLaunched: (nodeId, sessionId) => {
         entry.launched.set(nodeId, sessionId);
         // #2940: this restore isn't a person's start, so a keep_alive incident on the seat carries on.
@@ -415,8 +423,13 @@ export function restoreExistingRigUnattended(
   const db = deps.snapshotRepo.db;
   const attempts = automaticRestores.get(db) ?? new Map<string, AutomaticRestore>();
   automaticRestores.set(db, attempts);
+  attempts.get(rigId)?.releaseSnapshot?.();
   attempts.set(rigId, entry);
-  outcome.then((done) => { entry.settled = done; }, () => { attempts.delete(rigId); });
+  outcome.then((done) => { entry.settled = done; }, () => {
+    entry.releaseSnapshot?.();
+    // A newer attempt of the rig may have replaced this entry: it keeps its place and its hold.
+    if (attempts.get(rigId) === entry) attempts.delete(rigId);
+  });
   return outcome.then((done) => {
     if (!done.ok) return { errors: [done.choice.body.error] };
     const { result } = done;
