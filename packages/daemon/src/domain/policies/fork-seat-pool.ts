@@ -1493,10 +1493,7 @@ export function forkSeatPoolDispatchWindow(
   const window = new Set<string>();
   if (spec.drain || !state.model || state.restoring) return window;
   const modelSession = state.model.sessionName;
-  const busyRule = (spec.dispatchToParked?.busyProcesses?.length ?? 0) > 0;
-  const read: SeatPoolState = busyRule
-    ? { ...state, slots: state.slots.map((slot) => (slot.busyProcess === undefined ? { ...slot, busyProcess: SEAT_POOL_WINDOW_BUSY_UNREAD } : slot)) }
-    : state;
+  const read = seatPoolWindowRead(spec, state);
   // As planSeatPool's `movable`: a waiting row to the model (with dispatch_tag, carrying it) or to a seat the pool removed;
   // never a row to one of the pool's seats still on record.
   const seats = new Set(read.slots.filter((slot) => slot.nodeId === null || slot.nodeExists).map((slot) => slot.sessionName));
@@ -1532,6 +1529,60 @@ export function forkSeatPoolDispatchWindow(
     if (index >= 0 && index < coming) window.add(row.qitemId);
   }
   return window;
+}
+
+/** The pool as the dispatch window reads it: with `dispatch_to_parked.busy_processes`, a seat the latest busy read did
+ *  not look at counts as busy (SEAT_POOL_WINDOW_BUSY_UNREAD). */
+function seatPoolWindowRead(spec: SeatPoolSpec, state: SeatPoolState): SeatPoolState {
+  const busyRule = (spec.dispatchToParked?.busyProcesses?.length ?? 0) > 0;
+  return busyRule
+    ? { ...state, slots: state.slots.map((slot) => (slot.busyProcess === undefined ? { ...slot, busyProcess: SEAT_POOL_WINDOW_BUSY_UNREAD } : slot)) }
+    : state;
+}
+
+/** How many of the job's evaluations past a row's window the pool may keep the row with no capacity to move it (at least
+ *  one `cooldown_s`, so a pool in cooldown can still add before the row goes back). As upstream (mvschwarz/openrig#5187). */
+export const SEAT_POOL_OWNED_EVALUATIONS = 5;
+
+/**
+ * mvschwarz/openrig#5158 (#5187), ported to the fork's pool (T-035450): the pending rows to the model the pool owns
+ * whatever its capacity now, so the model seat, which can't take them, is not reminded of them. The dispatch window
+ * (forkSeatPoolDispatchWindow) leaves a row out only when the plan can prove a seat for it before the window ends; a pool
+ * at `max`, in cooldown or with more rows than seats coming put the row back in the reminder seconds after it arrived.
+ *
+ * The pool owns a row when all of these hold, the pool read as the window reads it (seatPoolWindowRead):
+ * - the pool can dispatch at all: not under `drain`, its model found and its rig not being restored;
+ * - it has a seat that serves: live (seatPoolLive), among the first `max` seats on record by slot number, and neither
+ *   stopped nor out of provider usage;
+ * - the row is pending to the model and the pool's by its tag (with `dispatch_tag`, only a row carrying it), and its wait
+ *   can be read.
+ * Past its window (`dispatch_after_s` plus `evaluationSeconds`, the job's next scheduled evaluation) the row is the
+ * model's again in two cases: a serving seat has been free (seatPoolReceives "free") for a whole evaluation, so the pool
+ * could have moved rows and did not, which gives back every row past its window; or the row has waited
+ * `SEAT_POOL_OWNED_EVALUATIONS` more evaluations, or one `cooldown_s` if that is longer, whatever the seats do. Pure.
+ */
+export function forkSeatPoolOwnedRows(spec: SeatPoolSpec, state: SeatPoolState, evaluationSeconds: number, nowMs: number): Set<string> {
+  const owned = new Set<string>();
+  if (spec.drain || !state.model || state.restoring) return owned;
+  const modelSession = state.model.sessionName;
+  const read = seatPoolWindowRead(spec, state);
+  const withinMax = new Set([...read.slots].sort((a, b) => a.slotId - b.slotId).slice(0, Math.max(0, spec.max)).map((slot) => slot.slotId));
+  const serving = (slot: SeatPoolSlotView) => withinMax.has(slot.slotId) && seatPoolLive(slot)
+    && slot.cause !== "stopped" && slot.cause !== "usage_limit";
+  if (!read.slots.some(serving)) return owned;
+  const freeAWholeEvaluation = read.slots.some((slot) => serving(slot) && seatPoolReceives(spec, slot, nowMs) === "free"
+    && slot.idleSince !== null && nowMs - Date.parse(slot.idleSince) >= evaluationSeconds * 1000);
+  const holdMs = Math.max(SEAT_POOL_OWNED_EVALUATIONS * evaluationSeconds, spec.cooldownSeconds) * 1000;
+  for (const row of read.pending) {
+    if (row.destination !== modelSession) continue;
+    if (spec.dispatchTag !== null && !row.tags.includes(spec.dispatchTag)) continue;
+    const waitingSinceMs = Date.parse(row.waitingSince);
+    if (!Number.isFinite(waitingSinceMs)) continue;
+    const windowEndMs = waitingSinceMs + (spec.dispatchAfterSeconds + evaluationSeconds) * 1000;
+    if (nowMs >= windowEndMs + holdMs || (freeAWholeEvaluation && nowMs >= windowEndMs)) continue;
+    owned.add(row.qitemId);
+  }
+  return owned;
 }
 
 /** A plan with nothing to do for one of these says so in the job's history (`seat_pool_held`); any other is quiet.
