@@ -2797,12 +2797,14 @@ describe("readForkSeatPoolState", () => {
     }, { jobId: JOB, targetSession: "dev-impl@r", spec: spec() });
 
     // Only pending rows, under the name the pool knows each seat by; a blocked, claimed or human row is never read.
+    // T-035776: each row carries its priority and pendingSince, which the pool's own reroute (q-moved) does not reset.
+    const routine = (pendingSince: string) => ({ priority: "routine", pendingSince });
     expect(state.pending).toEqual([
-      { qitemId: "q-old", destination: "dev-impl@r", waitingSince: "2026-11-09T11:05:00.000Z", tags: [] },
-      { qitemId: "q-model", destination: "dev-impl@r", waitingSince: "2026-11-09T11:20:00.000Z", tags: ["role:impl"] },
-      { qitemId: "q-slot", destination: "dev-impl-s1@r", waitingSince: "2026-11-09T11:30:00.000Z", tags: [] },
-      { qitemId: "q-removed", destination: "dev-impl-s3@r", waitingSince: "2026-11-09T11:40:00.000Z", tags: [] },
-      { qitemId: "q-moved", destination: "dev-impl@r", waitingSince: "2026-11-09T11:50:00.000Z", tags: [] },
+      { qitemId: "q-old", destination: "dev-impl@r", waitingSince: "2026-11-09T11:05:00.000Z", tags: [], ...routine("2026-11-09T11:05:00.000Z") },
+      { qitemId: "q-model", destination: "dev-impl@r", waitingSince: "2026-11-09T11:20:00.000Z", tags: ["role:impl"], ...routine("2026-11-09T11:20:00.000Z") },
+      { qitemId: "q-slot", destination: "dev-impl-s1@r", waitingSince: "2026-11-09T11:30:00.000Z", tags: [], ...routine("2026-11-09T11:30:00.000Z") },
+      { qitemId: "q-removed", destination: "dev-impl-s3@r", waitingSince: "2026-11-09T11:40:00.000Z", tags: [], ...routine("2026-11-09T11:40:00.000Z") },
+      { qitemId: "q-moved", destination: "dev-impl@r", waitingSince: "2026-11-09T11:50:00.000Z", tags: [], ...routine("2026-11-09T10:00:00.000Z") },
     ]);
     // The model, which the pool can only launch, waits out the limit; a seat whose session is gone is reaped. A seat is
     // out of usage by its own limit only, never by its model's: s1 shows its own state.

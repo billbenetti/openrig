@@ -20,6 +20,9 @@ import type { ProviderSignal } from "./provider/provider-types.js";
 import {
   FORK_SEAT_POOL_POLICY_NAME,
   forkSeatPoolDispatchWindow,
+  forkSeatPoolPriorityRank,
+  seatPoolMayTakeRetained,
+  seatPoolRetained,
   parseSeatPoolSpec,
   seatPoolLeftStopped,
   SEAT_POOL_DRAIN_ENDED,
@@ -566,20 +569,9 @@ function readRefusedBy(ctx: SeatPoolRefusalContext, qitemId: string, chain: stri
   return [...refused];
 }
 
-/** The dispatch rank of a queue priority, lower first (T-009034): critical, then urgent (and high), then routine (and
- *  normal, and any value the queue does not know), then low. The queue writes only routine, urgent and critical; the
- *  other names rank as they read (in any case: the CLI keeps a value it does not know as typed), so a row from an older or
- *  a foreign writer is never put first or dropped. With the pool at its max and urgent rows arriving as fast as it hands
- *  them out, a routine row waits; below the max it is demand and the pool grows. A low row ages (forkSeatPoolEffectiveRank). */
-export function forkSeatPoolPriorityRank(priority: string | null | undefined): number {
-  switch (priority?.toLowerCase()) {
-    case "critical": return 0;
-    case "urgent":
-    case "high": return 1;
-    case "low": return 3;
-    default: return 2;
-  }
-}
+/** The dispatch rank of a queue priority (T-009034): it lives with the planner since T-035776, which ranks the rows a
+ *  seat retained above `max` may take by it (seatPoolMayTakeRetained); exported here as before. */
+export { forkSeatPoolPriorityRank };
 
 /** The rank a pending row is handed out by (T-010078): its priority's rank, one level up once it has waited
  *  `agingSeconds` or more (since: when it became pending, T-010932), never above routine. So a low row that waited
@@ -650,6 +642,8 @@ function readPendingRows(
     return {
       qitemId: row.qitem_id, destination: sessionOf.get(row.destination_session)!, waitingSince: row.since,
       tags: row.tags ? JSON.parse(row.tags) as string[] : [],
+      // T-035776 (L4): what a seat retained above max may take, and for how long the row really waited.
+      priority: row.priority, pendingSince: row.pending_since,
       ...(refusedBy.length > 0 ? { refusedBy } : {}),
     };
   });
@@ -2380,7 +2374,8 @@ export class ForkSeatPoolExecutor {
     // A row the seat refused (T-008296) never goes to it while it is parked. The plan already leaves such a pair out
     // (its refusedBy comes from closed rows, which a later read cannot add to the planned row itself), so this fires
     // only for an intent that did not come from that plan: a guard of the executor's own, as the other rechecks here.
-    const refused = ctx.state.pending.find((row) => row.qitemId === intent.qitemId)?.refusedBy?.includes(slot.sessionName) ?? false;
+    const pendingRow = ctx.state.pending.find((row) => row.qitemId === intent.qitemId);
+    const refused = pendingRow?.refusedBy?.includes(slot.sessionName) ?? false;
     if (refused && mode === "parked") {
       this.record(jobId, false, "seat_pool_dispatch_skipped", { ...base, code: "refused_row" });
       return true;
@@ -2393,6 +2388,43 @@ export class ForkSeatPoolExecutor {
         usedPercentage: slot.context!.usedPercentage, sampledAt: slot.context!.sampledAt, limit: seatPoolContextLimit(ctx.spec),
       });
       return true;
+    }
+    // T-035776 (L1, L4): a pool above its max retains its free seats idle longest (seatPoolRetained, asked again now over
+    // the seats as they read now). A row that may not go to such a seat (seatPoolMayTakeRetained) is left to the next
+    // plan, which hands it to a seat that is not retained; so is an urgent (or high) one while another seat that is not
+    // retained receives now (it goes to a retained seat only when none does: Astra S1 of the cross-review). A critical
+    // row always goes. A row still addressed to a seat the pool removed is that seat's continuity (L3) and goes as before.
+    let overMax = false;
+    if (mode === "free" && pendingRow && pendingRow.destination === ctx.model.sessionName) {
+      // As the plan reads them: the host's load holds a parked seat back (seatPoolParkedLoadOver), Sol S2 of round 2.
+      const loadPerCpuPercent = this.parkedLoadNow(ctx.spec);
+      const modeNow = (s: SeatPoolSlotView) => {
+        const view = withBusy(s, busy);
+        return seatPoolReceives(ctx.spec, view, nowMs, { usageLimited: usageLimited.has(view.sessionName), loadPerCpuPercent });
+      };
+      const retained = seatPoolRetained(ctx.spec, ctx.state.slots, nowMs, modeNow);
+      if (retained.has(slot.slotId)) {
+        const may = seatPoolMayTakeRetained(pendingRow, nowMs);
+        // Another receiver as the plan would pick it (Sol S1 of round 2): a seat that refused the row never takes it while
+        // parked, and takes it while free only by B1, when no seat is starting (above max the pool has no room to add).
+        const starting = ctx.state.slots.some((s) => (s.phase === "adding" || s.phase === "added") && (s.nodeId === null || s.nodeExists));
+        const takes = (s: SeatPoolSlotView) => {
+          const m = modeNow(s);
+          if (m === null) return false;
+          return pendingRow.refusedBy?.includes(s.sessionName) !== true || (m === "free" && !starting);
+        };
+        const otherReceiver = may && forkSeatPoolPriorityRank(pendingRow.priority) !== 0
+          ? ctx.state.slots.find((s) => s.slotId !== slot.slotId && !retained.has(s.slotId) && takes(s)) ?? null
+          : null;
+        if (!may || otherReceiver) {
+          this.record(jobId, false, "seat_pool_dispatch_skipped", {
+            ...base, code: "retained_over_max", priority: pendingRow.priority ?? null, retained: [...retained],
+            ...(otherReceiver ? { receiver: otherReceiver.sessionName } : {}),
+          });
+          return true;
+        }
+        overMax = true;
+      }
     }
     if (intent.mode !== "parked") {
       if (mode !== "free") {
@@ -2435,6 +2467,8 @@ export class ForkSeatPoolExecutor {
       ...base,
       ...(ctx.spec.dispatchToParked ? { mode } : {}),
       ...(park ? { parkedQitemId: park.qitemId } : {}),
+      // T-035776 (L4): a row the pool lets onto a seat it retains above max says so.
+      ...(overMax ? { overMax: true } : {}),
       // Every park, so a give-back of this row can be told apart from a seat whose waits changed (parkedRefusal).
       ...(mode === "parked" && (slot.parkedRows?.length ?? 0) > 1
         ? { parkedRows: slot.parkedRows!.length, parkedQitemIds: slot.parkedRows!.map((p) => p.qitemId) } : {}),

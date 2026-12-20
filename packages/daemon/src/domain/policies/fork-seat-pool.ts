@@ -753,6 +753,12 @@ export interface SeatPoolPendingRow {
   /** When it reached `destination`: its latest reroute, or its creation. */
   waitingSince: string;
   tags: string[];
+  /** The row's queue priority, as the queue keeps it (T-035776, L4): which rows a seat retained above `max` may still take
+   *  (seatPoolMayTakeRetained). Absent or null: routine. */
+  priority?: string | null;
+  /** When the row last became pending outside the pool's own moves (readPendingRows' pending_since, T-010932): how long
+   *  it really waited, which a reroute does not reset (T-035776, L4). Absent: `waitingSince`. */
+  pendingSince?: string;
   /** Only with `dispatch_to_parked.refused_cooldown_s` above 0: the pool's seats (session names) that gave this row, or
    *  a row it succeeds by handoff, straight back to the model after the pool moved it to them, free or parked, without
    *  taking it: every such move of the row, not only the latest (a reroute keeps the row's id, so two parked seats could
@@ -797,8 +803,10 @@ export type SeatPoolIntent =
   /** Give back an adopted seat under drain: the pool's link ends, and the node and its session stay as they are. */
   | { kind: "unlink"; slotId: number }
   /** Move a waiting row to a free seat, only while it is still pending and addressed to `from`, and wake that seat.
-   *  `mode: "parked"` (absent for a free seat): the seat was planned as parked on its own wait (seatPoolCanReceive). */
-  | { kind: "dispatch"; qitemId: string; from: string; slotId: number; mode?: "parked" }
+   *  `mode: "parked"` (absent for a free seat): the seat was planned as parked on its own wait (seatPoolCanReceive).
+   *  `overMax: true`: the seat is one the pool retains above `max` (seatPoolRetained), and the row one it may still take
+   *  (seatPoolMayTakeRetained, T-035776). */
+  | { kind: "dispatch"; qitemId: string; from: string; slotId: number; mode?: "parked"; overMax?: true }
   /** Launch a stopped seat (the model or one of the pool's) that holds a waiting row. */
   | { kind: "relaunch"; seat: string; nodeId: string }
   /** Tell the model's escalation owner that a seat holding waiting rows needs input. */
@@ -816,6 +824,10 @@ export interface SeatPoolPlan {
   /** Extra seats wanted, or null when the pool holds as it is. */
   target: number | null;
   current: number;
+  /** Only above `max` (T-035776): how many seats the pool has beyond it (live + starting - max). */
+  over?: number;
+  /** Only above `max`, when any: the free seats retained (seatPoolRetained), by slot id, the longest idle first. */
+  retained?: number[];
 }
 
 /** Whether a seat is to be reaped: the pool added it, it was live, and its session is gone. An adopted seat is never
@@ -1089,6 +1101,75 @@ export function seatPoolOutOfUsage(state: Pick<SeatPoolState, "modelCause" | "sl
   return state.modelCause === "usage_limit" || state.slots.some((slot) => slot.nodeExists && slot.cause === "usage_limit");
 }
 
+/** The dispatch rank of a queue priority, lower first (T-009034): critical, then urgent (and high), then routine (and
+ *  normal, and any value the queue does not know), then low. The queue writes only routine, urgent and critical; the
+ *  other names rank as they read (in any case: the CLI keeps a value it does not know as typed), so a row from an older or
+ *  a foreign writer is never put first or dropped. With the pool at its max and urgent rows arriving as fast as it hands
+ *  them out, a routine row waits; below the max it is demand and the pool grows. A low row ages (forkSeatPoolEffectiveRank). */
+export function forkSeatPoolPriorityRank(priority: string | null | undefined): number {
+  switch (priority?.toLowerCase()) {
+    case "critical": return 0;
+    case "urgent":
+    case "high": return 1;
+    case "low": return 3;
+    default: return 2;
+  }
+}
+
+/** How long an urgent (or high) row waits before a seat retained above `max` may take it (T-035776, L4): 30 min. */
+export const SEAT_POOL_RETAINED_URGENT_WAIT_SECONDS = 1800;
+
+/**
+ * The free seats a pool above its `max` keeps out of the dispatch (T-035776, DECISAO-pool-acima-do-max L1), by slot id:
+ * with `over = live + starting - max` above 0 and the pool not draining, up to `over` of its seats that receive as free
+ * (`modeOf`, the same read the plan hands rows out by), were added by the pool (an adopted seat is never drained) and whose
+ * release was not refused lately (seatPoolReleaseRefused: the drain would skip them anyway), the longest idle first
+ * (`idleSince`, then the newest slot id). Such a seat reaches `idle_grace_s` and leaves by the drain the plan already has
+ * (L5), instead of taking the next row the moment it is free, which kept the pools above `max` for hours (20/12: qa 16 of
+ * 13, dev 15 of 14, ten plans in a row of scale_down with one dispatch each and no drain). Empty at or below `max`: the
+ * rule turns itself off in the same plan. A seat with an open row, a held message or a busy program is not free, so it
+ * is never retained (L3). The planner and the executor's recheck just before the move both ask this.
+ */
+export function seatPoolRetained(
+  spec: Pick<SeatPoolSpec, "max" | "drain">, slots: readonly SeatPoolSlotView[], nowMs: number,
+  modeOf: (slot: SeatPoolSlotView) => SeatPoolReceiveMode | null,
+): Set<number> {
+  const present = slots.filter((slot) => slot.nodeId === null || slot.nodeExists);
+  const over = seatPoolOver(spec, present);
+  if (spec.drain || over <= 0) return new Set();
+  const idleMs = (slot: SeatPoolSlotView) => {
+    const ms = slot.idleSince !== null ? Date.parse(slot.idleSince) : NaN;
+    return Number.isFinite(ms) ? ms : Infinity;
+  };
+  return new Set(present
+    .filter((slot) => seatPoolLive(slot) && !slot.adopted && !seatPoolReleaseRefused(slot, nowMs) && modeOf(slot) === "free")
+    .sort((a, b) => idleMs(a) - idleMs(b) || b.slotId - a.slotId)
+    .slice(0, over)
+    .map((slot) => slot.slotId));
+}
+
+/** How many seats the pool has beyond `max` (T-035776): its live seats plus the ones starting, minus `max`; 0 or less at
+ *  or below it. `present`: the seats whose node is there (or not made yet). */
+function seatPoolOver(spec: Pick<SeatPoolSpec, "max">, present: readonly SeatPoolSlotView[]): number {
+  return present.filter((slot) => seatPoolLive(slot) || slot.phase === "adding" || slot.phase === "added").length - spec.max;
+}
+
+/**
+ * Whether a waiting row may go to a seat the pool retains above `max` (T-035776, L4), asked only once no seat that is not
+ * retained takes it: a critical row always; an urgent (or high) one once it has been pending for
+ * SEAT_POOL_RETAINED_URGENT_WAIT_SECONDS (`pendingSince`, else `waitingSince`; an unreadable time refuses); a routine, a
+ * low or one with no priority never. The plain priority counts, not the aged rank: a low row that aged into routine is
+ * still not urgent.
+ */
+export function seatPoolMayTakeRetained(row: Pick<SeatPoolPendingRow, "priority" | "pendingSince" | "waitingSince">, nowMs: number): boolean {
+  const rank = forkSeatPoolPriorityRank(row.priority);
+  if (rank === 0) return true;
+  if (rank !== 1) return false;
+  const sinceMs = Date.parse(row.pendingSince ?? row.waitingSince);
+  // Written so that an unreadable time (NaN) refuses.
+  return nowMs - sinceMs >= SEAT_POOL_RETAINED_URGENT_WAIT_SECONDS * 1000;
+}
+
 /**
  * Pure: the same state and clock always give the same plan.
  *
@@ -1193,6 +1274,13 @@ export function planSeatPool(spec: SeatPoolSpec, state: SeatPoolState, nowMs: nu
   const roomNow = seatPoolRoom(spec, keptNow, state.adoptable.length);
   const canGrow = roomNow > 0 && !usageLimited;
   const refusedBy = (row: SeatPoolPendingRow, slot: SeatPoolSlotView) => row.refusedBy?.includes(slot.sessionName) === true;
+  // T-035776 (L1, L4): above `max`, the free seats idle longest are retained: they take a row only when no other seat
+  // does and the row may go to them (seatPoolMayTakeRetained), so they reach idle_grace_s and the drain. A row still
+  // addressed to a seat the pool removed is that seat's continuity (L3): it goes as before the rule, retained seat or not.
+  const retainedIds = seatPoolRetained(spec, state.slots, nowMs, (slot) => modes.get(slot) ?? null);
+  const retained = new Set(receivers.filter((slot) => retainedIds.has(slot.slotId)));
+  const unretained = receivers.filter((slot) => !retained.has(slot));
+  const removedSeatRow = (row: SeatPoolPendingRow) => row.destination !== model.sessionName;
   const receiving = new Set<SeatPoolSlotView>();
   const dispatched = new Set<SeatPoolPendingRow>();
   // The rows left waiting because the free seats that could take them refused them: each needs a seat the pool adds,
@@ -1201,10 +1289,15 @@ export function planSeatPool(spec: SeatPoolSpec, state: SeatPoolState, nowMs: nu
   for (const row of movable) {
     // Every receiver taken: the rest wait, but a row a free seat refused still counts in refusedLeft (no early break).
     const open = (slot: SeatPoolSlotView) => !receiving.has(slot) && !(modes.get(slot) === "parked" && refusedBy(row, slot));
-    const receiver = receivers.find((slot) => open(slot) && !refusedBy(row, slot))
-      ?? (canGrow || starting.length > 0 ? undefined : receivers.find(open));
+    const pick = (among: readonly SeatPoolSlotView[]) => among.find((slot) => open(slot) && !refusedBy(row, slot))
+      ?? (canGrow || starting.length > 0 ? undefined : among.find(open));
+    const choices = removedSeatRow(row) ? receivers : unretained;
+    let receiver = pick(choices);
+    // L4: only once no seat that is not retained takes it, and only a critical row or an urgent one that waited.
+    const overMax = !receiver && choices !== receivers && retained.size > 0 && seatPoolMayTakeRetained(row, nowMs);
+    if (overMax) receiver = pick([...retained]);
     if (!receiver) {
-      if (receivers.some((slot) => modes.get(slot) === "free" && refusedBy(row, slot))) refusedLeft.push(row);
+      if (choices.some((slot) => modes.get(slot) === "free" && refusedBy(row, slot))) refusedLeft.push(row);
       continue;
     }
     receiving.add(receiver);
@@ -1212,6 +1305,7 @@ export function planSeatPool(spec: SeatPoolSpec, state: SeatPoolState, nowMs: nu
     intents.push({
       kind: "dispatch", qitemId: row.qitemId, from: row.destination, slotId: receiver.slotId,
       ...(modes.get(receiver) === "parked" ? { mode: "parked" as const } : {}),
+      ...(overMax && retained.has(receiver) ? { overMax: true as const } : {}),
     });
   }
 
@@ -1251,13 +1345,18 @@ export function planSeatPool(spec: SeatPoolSpec, state: SeatPoolState, nowMs: nu
   // starting) and takes no row now holds the target up (occupied, never drained as free) until that row is taken or
   // leaves the queue. The demand command may count such a seat as free for the row (it can't tell): the target is at
   // least one seat for each such row.
-  const heldRefused = new Set(live.filter((slot) => modes.get(slot) === "free" && !receiving.has(slot)
+  // A retained seat (T-035776) never holds the target up this way: it is on its way out by the drain (L5).
+  const heldRefused = new Set(live.filter((slot) => modes.get(slot) === "free" && !receiving.has(slot) && !retained.has(slot)
     && refusedLeft.some((row) => refusedBy(row, slot))));
   const occupied = live.filter((slot) => ((!idle(slot) && !heldUnread(slot)) || receiving.has(slot) || heldRefused.has(slot)) && !fullSet.has(slot));
   const unread = live.filter((slot) => heldUnread(slot) && !receiving.has(slot));
   const free = live.filter((slot) => idle(slot) && !receiving.has(slot) && !heldRefused.has(slot)
     && nowMs - Date.parse(slot.idleSince!) >= spec.idleGraceSeconds * 1000);
   const current = live.length + starting.length;
+  // T-035776: said in the plan (and the job's history) only above `max`, so a plan at or below it reads as before.
+  const retainedOrder = [...retainedIds];
+  const overMaxFacts: Pick<SeatPoolPlan, "over" | "retained"> = current > spec.max && !spec.drain
+    ? { over: current - spec.max, ...(retainedOrder.length > 0 ? { retained: retainedOrder } : {}) } : {};
   const cooling = !spec.drain && state.lastScaleAt !== null && nowMs - Date.parse(state.lastScaleAt) < spec.cooldownSeconds * 1000;
 
   let target: number;
@@ -1277,7 +1376,7 @@ export function planSeatPool(spec: SeatPoolSpec, state: SeatPoolState, nowMs: nu
     if (desired === null) {
       // No current answer from the demand command: keep what exists and finish what was started.
       if (!usageLimited) for (const slot of starting) intents.push({ kind: "launch", slotId: slot.slotId });
-      return { intents, reason: "demand_sample_stale", target: null, current };
+      return { intents, reason: "demand_sample_stale", target: null, current, ...overMaxFacts };
     }
     target = Math.min(spec.max, Math.max(spec.min, desired,
       occupied.length + unread.length + starting.length + Math.max(0, refusedLeft.length - starting.length)));
@@ -1350,7 +1449,7 @@ export function planSeatPool(spec: SeatPoolSpec, state: SeatPoolState, nowMs: nu
     || live.some((slot) => slot.cause === "usage_limit" && !returning.has(slot)
       && seatPoolReceives(spec, { ...slot, cause: "idle" }, nowMs, { loadPerCpuPercent }) !== null));
   if (heldByLimit) reason = "usage_limit";
-  return { intents, reason, target, current };
+  return { intents, reason, target, current, ...overMaxFacts };
 }
 
 /** The busy reason the dispatch window gives a seat that the latest busy read did not look at (forkSeatPoolDispatchWindow):
@@ -1459,7 +1558,10 @@ export function makeSeatPoolPolicy(deps: SeatPoolPolicyDeps): Policy {
       const plan = planSeatPool(parsed.spec, state, deps.now?.() ?? Date.now(), 2 * job.intervalSeconds * 1000);
       // The executor also refreshes the demand sample, so a plan with nothing to do is still submitted.
       if (!deps.submit(job.jobId, plan.intents)) return { action: "skip", reason: "seat_pool_busy" };
-      const notes = { target: plan.target, current: plan.current, reason: plan.reason, intents: plan.intents };
+      const notes = {
+        target: plan.target, current: plan.current, reason: plan.reason, intents: plan.intents,
+        ...(plan.over !== undefined ? { over: plan.over } : {}), ...(plan.retained ? { retained: plan.retained } : {}),
+      };
       if (plan.intents.length > 0) return { action: "skip", reason: "seat_pool_planned", notes };
       // A pool held by something it can't fix says so in its history; a pool with nothing to change is quiet.
       return HELD_REASONS.has(plan.reason)
