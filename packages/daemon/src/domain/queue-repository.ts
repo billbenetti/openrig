@@ -6912,8 +6912,13 @@ export class QueueRepository {
 
   /** What wakes this parked row now: its CURRENT park's wake (QueueWakeRepository.getCurrentParkStatus), never an
    *  earlier park's job. The read for every diagnosis and backstop (rig parked, activity, the stuck sweep, the wake
-   *  ladder); the exit mechanisms below read the raw latest arm on purpose. */
+   *  ladder); the exit mechanisms below read the raw latest arm on purpose.
+   *  T-035426 (port 0.8.0): the current-park rule answers only while the row is `blocked`. A row that left `blocked`
+   *  has no current park, and it reads the latest arm as upstream does (getStatus), so a wake its unpark consumed or
+   *  failed to retain stays observable (`live: false`) instead of reading as no wake at all. */
   getParkWakeStatus(qitemId: string): ParkWakeStatus | null {
+    const row = this.db.prepare("SELECT state FROM queue_items WHERE qitem_id = ?").get(qitemId) as { state: string } | undefined;
+    if (row && row.state !== "blocked") return this.wakeRepo.getStatus(qitemId);
     return this.wakeRepo.getCurrentParkStatus(qitemId);
   }
 
