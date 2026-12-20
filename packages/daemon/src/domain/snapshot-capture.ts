@@ -9,7 +9,7 @@ import {
 import type { RigRepository } from "./rig-repository.js";
 import type { SessionRegistry } from "./session-registry.js";
 import type { EventBus } from "./event-bus.js";
-import { carriesDownSeatResumeSources, EVENT_SNAPSHOT_KEEP, EVENT_SNAPSHOT_KINDS, type SnapshotRepository } from "./snapshot-repository.js";
+import { carriesDownSeatResumeSources, type SnapshotRepository } from "./snapshot-repository.js";
 import type { PersistedEvent } from "./types.js";
 import type { CheckpointStore } from "./checkpoint-store.js";
 import type { Snapshot, SnapshotData } from "./types.js";
@@ -68,11 +68,9 @@ export class SnapshotCapture {
       const persistedEvent = this.eventBus.persistWithinTransaction({ type: "snapshot.created", rigId, snapshotId: snapshot.id, kind });
       return { snapshot, persistedEvent };
     })();
-    // An event snapshot is kept by kind, as a periodic one is. Retention only: a failed prune never costs this capture, and
-    // the next capture of the kind prunes again.
-    if (EVENT_SNAPSHOT_KINDS.has(kind)) {
-      try { this.snapshotRepo.pruneSnapshotsByKindKeepingUsable(rigId, kind, EVENT_SNAPSHOT_KEEP); } catch { /* retried next capture */ }
-    }
+    // An event snapshot is kept by kind, as a periodic one is, but the capture no longer prunes: deciding what a comeback
+    // still needs reads every snapshot of the rig, which held the event loop on a large database. The event-snapshot
+    // drain (event-snapshot-retention.ts) applies the same policy off the capture path, in bounded steps.
     if (opts?.deferNotify) opts.deferNotify(persistedEvent);
     else this.eventBus.notifySubscribers(persistedEvent);
     return snapshot;
