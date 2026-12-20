@@ -92,9 +92,8 @@ export interface ParkedOwnerConsumerDeps {
      *  whole set instead of one per row. Preferred when present. */
     recoveryOwnedAmong?: (qitemIds: string[]) => ReadonlySet<string>;
     /** #4502: the seat's rows an active seat pool whose model the seat is acts on: those inside its dispatch window and,
-     *  while the pool has a live seat within `max` (#5158), those it owns by its tag whatever its capacity; past the window,
-     *  only until a seat has been free a whole evaluation or a few more evaluations have passed. They are left out of the
-     *  reminder. Without it, or when it throws, every row counts. */
+     *  while the pool has a live seat within `max` (#5158), those it owns by its tag whatever its capacity, for a bounded
+     *  time past the window. They are left out of the reminder. Without it, or when it throws, every row counts. */
     inPoolDispatchWindow?: (sessionName: string, qitemIds: string[]) => ReadonlySet<string>;
   };
   /** Optional attempt provenance; the transport still binds the actual recipient. */

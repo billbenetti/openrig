@@ -1556,10 +1556,12 @@ export const SEAT_POOL_OWNED_EVALUATIONS = 5;
  *   stopped nor out of provider usage;
  * - the row is pending to the model and the pool's by its tag (with `dispatch_tag`, only a row carrying it), and its wait
  *   can be read.
- * Past its window (`dispatch_after_s` plus `evaluationSeconds`, the job's next scheduled evaluation) the row is the
- * model's again in two cases: a serving seat has been free (seatPoolReceives "free") for a whole evaluation, so the pool
- * could have moved rows and did not, which gives back every row past its window; or the row has waited
- * `SEAT_POOL_OWNED_EVALUATIONS` more evaluations, or one `cooldown_s` if that is longer, whatever the seats do. Pure.
+ * Past its window (`dispatch_after_s` plus `evaluationSeconds`, the job's next scheduled evaluation) the row stays the
+ * pool's for `SEAT_POOL_OWNED_EVALUATIONS` more evaluations, or one `cooldown_s` if that is longer, whatever the seats
+ * do, and is the model's again after that. Unlike upstream, a seat free for a whole evaluation gives nothing back early:
+ * the fork's pool has no dispatch guard to veto a move, and a free seat it leaves without the row is its own choice for a
+ * while (a seat that refused the row while the pool grows, a run still being applied, a long gate handed back), which
+ * the reminder would only interrupt; the hold bounds every such wait. Pure.
  */
 export function forkSeatPoolOwnedRows(spec: SeatPoolSpec, state: SeatPoolState, evaluationSeconds: number, nowMs: number): Set<string> {
   const owned = new Set<string>();
@@ -1570,8 +1572,6 @@ export function forkSeatPoolOwnedRows(spec: SeatPoolSpec, state: SeatPoolState, 
   const serving = (slot: SeatPoolSlotView) => withinMax.has(slot.slotId) && seatPoolLive(slot)
     && slot.cause !== "stopped" && slot.cause !== "usage_limit";
   if (!read.slots.some(serving)) return owned;
-  const freeAWholeEvaluation = read.slots.some((slot) => serving(slot) && seatPoolReceives(spec, slot, nowMs) === "free"
-    && slot.idleSince !== null && nowMs - Date.parse(slot.idleSince) >= evaluationSeconds * 1000);
   const holdMs = Math.max(SEAT_POOL_OWNED_EVALUATIONS * evaluationSeconds, spec.cooldownSeconds) * 1000;
   for (const row of read.pending) {
     if (row.destination !== modelSession) continue;
@@ -1579,7 +1579,7 @@ export function forkSeatPoolOwnedRows(spec: SeatPoolSpec, state: SeatPoolState, 
     const waitingSinceMs = Date.parse(row.waitingSince);
     if (!Number.isFinite(waitingSinceMs)) continue;
     const windowEndMs = waitingSinceMs + (spec.dispatchAfterSeconds + evaluationSeconds) * 1000;
-    if (nowMs >= windowEndMs + holdMs || (freeAWholeEvaluation && nowMs >= windowEndMs)) continue;
+    if (nowMs >= windowEndMs + holdMs) continue;
     owned.add(row.qitemId);
   }
   return owned;

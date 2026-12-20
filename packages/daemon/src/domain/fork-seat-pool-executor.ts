@@ -898,8 +898,8 @@ export interface ForkSeatPoolDispatchWindowReads {
  * command's answer counts as the policy counts it (two `intervalSeconds`).
  *
  * The same pool also leaves out the rows it owns whatever its capacity (forkSeatPoolOwnedRows, #5158, T-035450): with a
- * serving seat, a tagged row to the model stays the pool's past the window until a seat has been free a whole evaluation,
- * or for SEAT_POOL_OWNED_EVALUATIONS evaluations (or one cooldown) more.
+ * serving seat, a tagged row to the model stays the pool's past the window for SEAT_POOL_OWNED_EVALUATIONS evaluations
+ * (or one cooldown) more.
  *
  * `sessionName` is the model seat when the queue reaches the model's node by it now (an adopted physical session too), or,
  * when no node holds it now, when it is the pool's target and no other seat's session holds or held that spelling, as the
@@ -937,7 +937,7 @@ export function readForkSeatPoolDispatchWindow(deps: ForkSeatPoolDispatchWindowR
       if (asked.has(qitemId)) inWindow.add(qitemId);
     }
     // #5158 (T-035450): a pool with a serving seat owns its tagged rows to the model whatever its capacity, past the window
-    // only until a seat has been free a whole evaluation or the hold ends (forkSeatPoolOwnedRows).
+    // until the hold ends (forkSeatPoolOwnedRows).
     for (const qitemId of forkSeatPoolOwnedRows(spec, state, cadence, nowMs)) {
       if (asked.has(qitemId)) inWindow.add(qitemId);
     }
