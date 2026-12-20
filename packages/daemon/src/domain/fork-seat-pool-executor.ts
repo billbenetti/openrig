@@ -1397,9 +1397,17 @@ export class ForkSeatPoolExecutor {
       controller, lingering: [], applied: Promise.resolve(), done: Promise.resolve(), tick: this.deps.launchBudget?.currentTick(),
       cancelled: new Promise((resolve) => controller.signal.addEventListener("abort", () => resolve(), { once: true })),
     };
-    run.applied = this.apply(jobId, intents, run)
-      .catch((error) => this.deps.record(jobId, { failed: true, reason: "seat_pool_run_failed", notes: { error: (error as Error).message } }));
-    run.done = run.applied.then(() => Promise.allSettled(run.lingering)).then(() => { this.runs.delete(jobId); });
+    run.applied = this.apply(jobId, intents, run).catch((error) => {
+      // openrig#5163 (B2 of the F3): the history entry is another INSERT; with the database still busy it throws too,
+      // and an applied/done that rejects has no observer (settled() is only awaited when called): one line, no database.
+      try {
+        this.deps.record(jobId, { failed: true, reason: "seat_pool_run_failed", notes: { error: (error as Error).message } });
+      } catch (recordError) {
+        console.warn(`[seat-pool] ${jobId}: run failed (${(error as Error).message}) and its history entry was not recorded: ${(recordError as Error).message}`);
+      }
+    });
+    // The run always ends cleared, so a failed one never leaves the job busy until a restart.
+    run.done = run.applied.then(() => Promise.allSettled(run.lingering)).catch(() => undefined).then(() => { this.runs.delete(jobId); });
     this.runs.set(jobId, run);
     return true;
   }
