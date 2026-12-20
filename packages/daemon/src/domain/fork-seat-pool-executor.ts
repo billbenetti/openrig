@@ -1221,8 +1221,10 @@ interface Context {
 const STOPPED_CODES = new Set(["session_not_live", "no_session"]);
 /** The forced pass reads a seat's open rows page by page (openRows is bounded): at most this many reads per seat. */
 const SEAT_POOL_DRAIN_MOVE_PASSES = 20;
-/** A reroute refused because the row was claimed, closed or moved since the plan: nothing failed. */
-const ROW_MOVED_ON = new Set(["fallback_state_mismatch", "fallback_destination_mismatch", "qitem_not_found"]);
+/** A reroute refused because the row was claimed, closed or moved since the plan: nothing failed. A row fenced by a queue
+ *  transfer (`qitem_fenced`, v0.8.0) moved on too: it is another host's work, and it stays pending here behind its fence
+ *  (D11 of the v0.8.0 port, T-035222). The slot's removal still waits for the reconciliation (`active_qitems`). */
+const ROW_MOVED_ON = new Set(["fallback_state_mismatch", "fallback_destination_mismatch", "qitem_not_found", "qitem_fenced"]);
 /** A long-gate handoff refused because the rows or the seat changed since the plan (T-012673), or because a row can't go
  *  as it is (what wakes it, a row of the fixed seat waiting on it; the plan reads both, so only a change since then):
  *  nothing failed, and the rows stay. A destination the queue does not take is a failure (the spec's `to` is wrong),
