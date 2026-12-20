@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type Database from "better-sqlite3";
 import { createFullTestDb } from "./helpers/test-app.js";
 import { createDb } from "../src/db/connection.js";
@@ -256,6 +256,37 @@ describe("seat-pool executor", () => {
     history = [];
   });
   afterEach(() => db.close());
+
+  it("openrig#5163 (B2 of the F3): a failed run whose history entry throws SQLITE_BUSY leaves no unhandled rejection, clears the run and takes the job's next submit", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on("unhandledRejection", onUnhandled);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const busy = () => Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+      const executor: ForkSeatPoolExecutor = new ForkSeatPoolExecutor({
+        slots,
+        readJob: () => { throw new Error("job read failed"); },
+        readState: () => world.state(slots, executor, jobSpec),
+        outOfUsage: async () => seatPoolOutOfUsage(world.state(slots, executor, jobSpec)),
+        effects: world.effects(),
+        record: () => { throw busy(); },
+        now: () => new Date(T0),
+      });
+      expect(executor.submit(JOB, [{ kind: "add", count: 1 }])).toBe(true);
+      // Nobody awaits settled(), as in the daemon: the run's promises must still end observed.
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(unhandled).toEqual([]);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0]![0])).toMatch(/database is locked/);
+      expect(executor.submit(JOB, [{ kind: "add", count: 1 }])).toBe(true);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      warn.mockRestore();
+    }
+  });
 
   it("adds, prepares and launches each seat, in that order, with its own name and working directory", async () => {
     await run(makeExecutor(), [{ kind: "add", count: 2 }]);
