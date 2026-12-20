@@ -315,6 +315,8 @@ export interface AppDeps {
   /** Concrete local relay inbound handler (`POST /api/gateway/relay/inbound`). */
   relayInboundHandler?: import("./domain/gateway/relay-inbound.js").RelayInboundHandler;
   periodicSnapshotScheduler?: import("./domain/periodic-snapshot-scheduler.js").PeriodicSnapshotScheduler;
+  /** The drain of the event snapshot kinds (EVENT_SNAPSHOT_KINDS), off the capture path. */
+  eventSnapshotRetentionScheduler?: import("./domain/event-snapshot-retention.js").EventSnapshotRetentionScheduler;
   workflowRuntime?: WorkflowRuntime;
   /**
    * Absolute path to the daemon's bundled built-in workflow-specs

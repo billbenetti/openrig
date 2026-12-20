@@ -140,7 +140,7 @@ describe("P16 — AppDeps members with safety semantics are composed (definednes
     "queueRepo", "inboxHandler", "outboxHandler", "sessionTransport",
     "transcriptStore", "providerService", "seatIdentityReconciler",
     "seatActivityService", "watchdogJobsRepo", "watchdogHistoryLog",
-    "watchdogPolicyEngine", "watchdogScheduler", "periodicSnapshotScheduler",
+    "watchdogPolicyEngine", "watchdogScheduler", "periodicSnapshotScheduler", "eventSnapshotRetentionScheduler",
     "workflowRuntime", "selfAttachService", "rigLifecycleService",
     "resumeMetadataRefresher", "runtimeAdapters",
     "seatStructuralActivityService",

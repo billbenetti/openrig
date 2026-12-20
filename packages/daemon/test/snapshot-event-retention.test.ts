@@ -12,6 +12,7 @@ import { CheckpointStore } from "../src/domain/checkpoint-store.js";
 import * as snapshots from "../src/domain/snapshot-repository.js";
 import { SnapshotRepository } from "../src/domain/snapshot-repository.js";
 import { SnapshotCapture } from "../src/domain/snapshot-capture.js";
+import { drainEventSnapshotsUntilQuiet } from "../src/domain/event-snapshot-retention.js";
 import type { SnapshotData } from "../src/domain/types.js";
 
 /** The six event kinds, named here so a build without them still loads this file and fails on behaviour. The rehydrate
@@ -38,6 +39,8 @@ describe("event snapshots are kept by kind", () => {
     });
   }
   const idsOf = (rigId: string, kind: string) => repo.listSnapshots(rigId, { kind }).map((s) => s.id);
+  /** The capture no longer prunes: the event-snapshot drain does, in ticks, until one reads and deletes nothing. */
+  const drain = () => drainEventSnapshotsUntilQuiet(db, { snapshotRepo: repo, log: () => {} });
 
   it("covers the six event kinds, keeping ten of each", () => {
     expect([...(snapshots.EVENT_SNAPSHOT_KINDS ?? [])].sort()).toEqual(KINDS);
@@ -106,8 +109,9 @@ describe("event snapshots are kept by kind", () => {
       rigId = rig.id;
     });
 
-    it.each(KINDS)("a %s capture keeps that kind's newest ten, and the newest is the one a restore picks", (kind) => {
+    it.each(KINDS)("a %s capture keeps that kind's newest ten, and the newest is the one a restore picks", async (kind) => {
       for (let i = 0; i < 13; i++) capture.captureSnapshot(rigId, kind);
+      await drain();
       const kept = idsOf(rigId, kind);
       expect(kept).toHaveLength(10);
       expect(repo.findLatestRestoreUsable(rigId)?.id).toBe(kept[0]);
@@ -122,7 +126,7 @@ describe("event snapshots are kept by kind", () => {
 
     // #4509 F1: a comeback picks the newest snapshot that holds the node with one running occupant. Ten later captures with
     // the node present but its occupant gone are still restore-usable, and the prune keeps the one comeback still needs.
-    it("keeps the snapshot a pool comeback would pick when later captures have no running occupant", () => {
+    it("keeps the snapshot a pool comeback would pick when later captures have no running occupant", async () => {
       const registry = new SessionRegistry(db);
       const node = new RigRepository(db).getRig(rigId)!.nodes[0]!;
       const session = registry.registerSession(node.id, "worker@r01");
@@ -131,6 +135,7 @@ describe("event snapshots are kept by kind", () => {
       expect(repo.selectComebackSnapshot(rigId, node.id, node.logicalId).chosen?.id).toBe(s0.id);
       registry.updateStatus(session.id, "exited");
       for (let i = 0; i < 10; i++) capture.captureSnapshot(rigId, "runtime-switch");
+      await drain();
       const kept = idsOf(rigId, "runtime-switch");
       expect(kept).toHaveLength(11);
       expect(kept).toContain(s0.id);
@@ -139,6 +144,7 @@ describe("event snapshots are kept by kind", () => {
       const next = registry.registerSession(node.id, "worker@r01");
       registry.updateStatus(next.id, "running");
       const s11 = capture.captureSnapshot(rigId, "runtime-switch");
+      await drain();
       expect(repo.selectComebackSnapshot(rigId, node.id, node.logicalId).chosen?.id).toBe(s11.id);
       expect(idsOf(rigId, "runtime-switch")).not.toContain(s0.id);
       expect(idsOf(rigId, "runtime-switch")).toHaveLength(10);
@@ -146,7 +152,7 @@ describe("event snapshots are kept by kind", () => {
 
     // Periodic captures go by the periodic scheduler's own retention, which doesn't ask what comeback needs. While comeback's
     // choice for a node is a periodic capture, the event capture it would fall back to stays, through both retentions.
-    it("keeps the event capture comeback falls back to while its choice is a periodic capture that can age out", () => {
+    it("keeps the event capture comeback falls back to while its choice is a periodic capture that can age out", async () => {
       const registry = new SessionRegistry(db);
       const node = new RigRepository(db).getRig(rigId)!.nodes[0]!;
       const session = registry.registerSession(node.id, "worker@r01");
@@ -157,6 +163,7 @@ describe("event snapshots are kept by kind", () => {
       registry.updateStatus(session.id, "exited");
       // Ten fresh launches (each capture prunes its kind), then ten periodic captures pruned as the periodic scheduler does.
       for (let i = 0; i < 10; i++) capture.captureSnapshot(rigId, "fresh-launch");
+      await drain();
       expect(idsOf(rigId, "fresh-launch")).toContain(event.id);
       for (let i = 0; i < 10; i++) {
         capture.captureSnapshot(rigId, "auto-periodic");
@@ -166,7 +173,7 @@ describe("event snapshots are kept by kind", () => {
       expect(repo.selectComebackSnapshot(rigId, node.id, node.logicalId).chosen?.id).toBe(event.id);
     });
 
-    it("keeps no comeback source for a node that's been removed", () => {
+    it("keeps no comeback source for a node that's been removed", async () => {
       const rigRepo = new RigRepository(db);
       const registry = new SessionRegistry(db);
       const removed = rigRepo.addNode(rigId, "gone", { role: "worker", runtime: "codex" });
@@ -175,19 +182,25 @@ describe("event snapshots are kept by kind", () => {
       const s0 = capture.captureSnapshot(rigId, "runtime-switch");
       registry.updateStatus(session.id, "exited");
       for (let i = 0; i < 10; i++) capture.captureSnapshot(rigId, "runtime-switch");
+      await drain();
       expect(idsOf(rigId, "runtime-switch")).toContain(s0.id); // still this node's comeback source
       rigRepo.deleteNode(removed.id);
       capture.captureSnapshot(rigId, "runtime-switch");
+      await drain();
       expect(idsOf(rigId, "runtime-switch")).not.toContain(s0.id);
       expect(idsOf(rigId, "runtime-switch")).toHaveLength(10);
     });
 
-    it("a prune that fails never costs the capture", () => {
-      const original = repo.pruneSnapshotsByKindKeepingUsable.bind(repo);
-      repo.pruneSnapshotsByKindKeepingUsable = () => { throw new Error("prune failed (test)"); };
-      const snap = capture.captureSnapshot(rigId, "fresh-launch");
-      expect(repo.getSnapshot(snap.id)).not.toBeNull();
-      repo.pruneSnapshotsByKindKeepingUsable = original;
+    it("a tick that fails never costs the capture nor the next tick", async () => {
+      const ids = Array.from({ length: 12 }, () => capture.captureSnapshot(rigId, "fresh-launch").id);
+      const original = repo.decideEventRetention.bind(repo);
+      repo.decideEventRetention = () => { throw new Error("prune failed (test)"); };
+      const failed = await drainEventSnapshotsUntilQuiet(db, { snapshotRepo: repo, log: () => {}, maxTicks: 1 });
+      expect(failed.steps.some((step) => step.error === "prune failed (test)")).toBe(true);
+      expect(idsOf(rigId, "fresh-launch")).toEqual(ids.slice().reverse());
+      repo.decideEventRetention = original;
+      await drain();
+      expect(idsOf(rigId, "fresh-launch")).toEqual(ids.slice(2).reverse());
     });
   });
 });
