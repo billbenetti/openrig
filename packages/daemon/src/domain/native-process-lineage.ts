@@ -71,7 +71,6 @@ function tokens(command: string, limit = Infinity): string[] {
       depth -= 1;
     } else if (/\s/.test(char) && depth === 0) {
       append(index);
-      if (result.length >= limit) return result;
       start = index + 1;
       // Each token depends only on the text before its end, so the first `limit` tokens are the same as the full split's.
       if (result.length >= limit) return result;
@@ -1536,7 +1535,7 @@ export async function verifyPaneEmptyShell(input: {
           const children = await readProcessChildrenNow(pid);
           if (children && children.length > 0) throw new Error("the shell has a child process");
           return census.rows;
-        });
+        }, { caller: currentProcessCaller() });
       const root = await observedIdleShellRoot(rows, pid, input.consoleProcesses);
       return root && !rows.some(row => row.ppid === root.pid) ? shellFingerprint(root) : null;
     } catch { return null; }

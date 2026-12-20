@@ -1,6 +1,6 @@
 import { Command } from "commander";
 import { lstatSync, readFileSync } from "node:fs";
-import { DaemonClient, operatorAuthHeaders, withOperatorBearerRetry } from "../client.js";
+import { DaemonClient, withOperatorBearerRetry } from "../client.js";
 import { getDaemonStatus, getDaemonUrl, daemonStatusGuard, type LifecycleDeps } from "../daemon-lifecycle.js";
 import { resolveSenderSession } from "../sender-identity.js";
 import { realDeps } from "./daemon.js";
@@ -365,10 +365,12 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
     .argument("<network>", "The network: its handle, id or label, or the enrollment id rig network status shows")
     .option("--json", "Print JSON")
     .action(async (network: string, opts: { json?: boolean }) => {
-      const daemon = await client();
-      if (!daemon) return;
-      const res = await daemon.post<Record<string, unknown>>(`/api/network/installations/${encodeURIComponent(network)}/unenroll`, {},
-        { headers: operatorAuthHeaders(), timeoutMs: ACCOUNT_WRITE_TIMEOUT_MS });
+      const w = await writer();
+      if (!w) return;
+      const { daemon, url } = w;
+      const res = await withOperatorBearerRetry(url, undefined, (headers) => daemon.post<Record<string, unknown>>(
+        `/api/network/installations/${encodeURIComponent(network)}/unenroll`, {}, { headers, timeoutMs: ACCOUNT_WRITE_TIMEOUT_MS }),
+        { fallback: "terminal" });
       finish(res.status, res.data, opts.json, (raw) => {
         const u = raw as unknown as Installation & { endedBindings?: Array<{ id: string; localSession: string; participantName: string | null }>; account?: string; accountProblem?: string; problems?: string[] };
         const ended = u.endedBindings ?? [];
@@ -396,8 +398,9 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
         process.exitCode = 1;
         return;
       }
-      const daemon = await client();
-      if (!daemon) return;
+      const w = await writer();
+      if (!w) return;
+      const { daemon, url } = w;
       if (choice === undefined) {
         const res = await daemon.get<{ installations?: Installation[]; inventory?: { installations?: InventoryStatus[] } | null }>("/api/network/bindings");
         if (res.status >= 400) return finish(res.status, res.data, opts.json, () => "");
@@ -418,8 +421,8 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
         const s = res.data.inventory?.installations?.find((x) => x.installation === i.id);
         return finish(200, { ...i, inventory: s ?? null }, opts.json, () => `${enrolled(i)}\n${sharingLine(i)}${inventoryLine(s)}`);
       }
-      const res = await daemon.post<Record<string, unknown>>(`/api/network/installations/${encodeURIComponent(network)}/sharing`, { sharing: choice },
-        { headers: operatorAuthHeaders() });
+      const res = await withOperatorBearerRetry(url, undefined, (headers) => daemon.post<Record<string, unknown>>(
+        `/api/network/installations/${encodeURIComponent(network)}/sharing`, { sharing: choice }, { headers }), { fallback: "terminal" });
       finish(res.status, res.data, opts.json, (raw) => {
         const i = raw as unknown as Installation;
         const lines = [enrolled(i), sharingLine(i)];

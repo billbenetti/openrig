@@ -212,7 +212,7 @@ import { readProcTmuxPane } from "./domain/seat-pool-busy.js";
 import { readProcessTable } from "./domain/process-table.js";
 import {
   readForkSeatPoolBusyCandidates, readForkSeatPoolDispatchWindow, readForkSeatPoolState, runForkSeatPoolCommand, unionPoolDispatchWindows, ForkSeatPoolExecutor, ForkSeatPoolSlots, forkSeatPoolQueueEffects, forkSeatPoolUsageLimitPools,
-  forkSlotMemberFragment,
+  forkSlotMemberFragment, forkSeatPoolContextReading,
 } from "./domain/fork-seat-pool-executor.js";
 import { LaunchBudget, launchBudgetLimits, sampleHost } from "./domain/launch-budget.js";
 import { launchStatusIsRunning } from "./domain/restore-orchestrator.js";
@@ -3051,10 +3051,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       busyProcess: busy ? (sessionName) => busy.get(sessionName) : undefined,
       // Read for a seat the pool added while context_limit_percent is above 0 (T-012383): its live occupant's
       // status-line sidecar, the one the Billverso's orchestration gate reads (portao._contexto).
-      contextUsage: (nodeId, sessionName) => {
-        const usage = contextUsageStore.readSidecarForNode(nodeId, sessionName);
-        return usage.availability === "known" ? { usedPercentage: usage.usedPercentage, sampledAt: usage.sampledAt } : null;
-      },
+      contextUsage: (nodeId, sessionName) => forkSeatPoolContextReading(contextUsageStore.readSidecarForNode(nodeId, sessionName)),
       // T-018090 (the head-of-line block): a seat whose release command refused it lately is out of the drain order.
       releaseRefusedUntilMs: (jobId, slot) => forkSeatPoolExecutor.releaseRefusedUntilMs(jobId, slot),
     }, job);

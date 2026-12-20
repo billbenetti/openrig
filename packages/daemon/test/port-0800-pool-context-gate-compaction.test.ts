@@ -1,14 +1,13 @@
 // T-035222 (port 0.8.0, F1): the upstream #4446 (aa639006d) lets a status-line sample carry only Claude's compaction
 // figure (Claude Code 2.1.336+ counts `used_percentage` against the auto-compact window; without total_input_tokens the
-// full-window figure is unknown); the fork's pool context gate (startup.ts contextUsage -> readSidecarForNode, applied
-// only on availability "known") must neither hold nor free a slot by that compaction figure. ARQUITETURA §3 (#4446).
+// full-window figure is unknown). The fork's pool context gate (startup.ts contextUsage -> forkSeatPoolContextReading over
+// readSidecarForNode, applied only on availability "known") reads the figure that predicts losing context, as the
+// upstream's compaction readers do (compactionBasisPercentage, #4002/#4446): the compaction figure when the sample has
+// one, else the full window. It is the number the Billverso's orchestration gate (portao._contexto) reads from the same
+// sidecar, so context_limit_percent keeps its meaning across the port (Neon S1, ARQUITETURA §3 #4446).
 //
-// The behavior this file fixes, decided from the code: `context_limit_percent` was calibrated on the full-window
-// `usedPercentage` (T-012383), and ContextUsage.usedPercentage stays full-window on every Claude version
-// (normalizeSample). So readSidecarForNode reads a compaction-only sample as known, usedPercentage null, the figure kept
-// apart in compactionUsedPercentage; the startup adapter hands the pool { usedPercentage: null }, which contextOf drops,
-// so the slot carries no reading (as a sample with no percentage did before the port): the compaction figure never
-// holds it. When the tokens are there, the full-window figure alone decides, whatever the compaction figure says.
+// So a compaction-only sample is not dropped: at 85% it holds the slot (default limit 40). With the tokens, the
+// compaction figure still decides: 12% of the window at 95% of compaction holds; 45% of the window at 30% frees.
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
@@ -23,7 +22,7 @@ import { OutboxHandler } from "../src/domain/outbox-handler.js";
 import { QueueRepository } from "../src/domain/queue-repository.js";
 import { WatchdogJobsRepository } from "../src/domain/watchdog-jobs-repository.js";
 import { ContextUsageStore } from "../src/domain/context-usage-store.js";
-import { readForkSeatPoolState, ForkSeatPoolSlots, forkSeatSessionName } from "../src/domain/fork-seat-pool-executor.js";
+import { readForkSeatPoolState, ForkSeatPoolSlots, forkSeatSessionName, forkSeatPoolContextReading } from "../src/domain/fork-seat-pool-executor.js";
 import {
   parseSeatPoolSpec,
   planSeatPool,
@@ -99,7 +98,7 @@ describe("T-035222 port 0.8.0: readSidecarForNode with a sample carrying only Cl
   });
 });
 
-describe("T-035222 port 0.8.0: the pool's context gate reads the full-window figure only (#4446)", () => {
+describe("T-035222 port 0.8.0: the pool's context gate reads the compaction basis (#4446, Neon S1)", () => {
   let home: string;
   let db: Database.Database;
   let rigRepo: RigRepository;
@@ -131,8 +130,7 @@ describe("T-035222 port 0.8.0: the pool's context gate reads the full-window fig
     writeFileSync(join(home, "state", "context-usage", `${session}.json`), JSON.stringify(sample));
   };
 
-  /** The reader as startup.ts builds it (contextUsage, startup.ts:3054-3057): the live occupant's sidecar, passed on only
-   *  when it reads as known. */
+  /** The reader as startup.ts builds it (contextUsage): the live occupant's sidecar through forkSeatPoolContextReading. */
   const readState = (): SeatPoolState => readForkSeatPoolState({
     db,
     slots,
@@ -143,10 +141,7 @@ describe("T-035222 port 0.8.0: the pool's context gate reads the full-window fig
     seatState: () => ({ activity: "idle-at-prompt", needsInput: { count: 0 }, backgroundWork: null, changedAt: IDLE_SINCE }) as never,
     restoring: () => false,
     demand: () => null,
-    contextUsage: (nodeId, sessionName) => {
-      const usage = store.readSidecarForNode(nodeId, sessionName);
-      return usage.availability === "known" ? { usedPercentage: usage.usedPercentage, sampledAt: usage.sampledAt } : null;
-    },
+    contextUsage: (nodeId, sessionName) => forkSeatPoolContextReading(store.readSidecarForNode(nodeId, sessionName)),
   }, { jobId, targetSession: MODEL, spec });
 
   beforeEach(async () => {
@@ -184,35 +179,43 @@ describe("T-035222 port 0.8.0: the pool's context gate reads the full-window fig
     vi.useRealTimers();
   });
 
-  it("a compaction-only sample at 85% does not hold the slot: it carries no reading, as a sample with no percentage, and takes the row", () => {
+  it("a compaction-only sample at 85% holds the slot: the compaction figure is the reading, past the default limit 40", () => {
     const s24 = poolSeat("build.dev-1-s24");
     writeSidecar(s24.session, claudeSample(s24.session, { version: "2.1.336", usedPercentage: 85 }));
     const view = readState().slots.find((s) => s.sessionName === s24.session)!;
-    expect(view).not.toHaveProperty("context");
-    expect(seatPoolContextOver(spec, view, T0)).toBe(false);
-    expect(seatPoolCanReceive(spec, view, T0)).toBe("free");
+    expect(view.context).toEqual({ usedPercentage: 85, sampledAt: SAMPLED_AT });
+    expect(seatPoolContextOver(spec, view, T0)).toBe(true);
+    expect(seatPoolCanReceive(spec, view, T0)).toBeNull();
+    expect(dispatches(planSeatPool(spec, readState(), T0, 120_000).intents)).toEqual([]);
+  });
+
+  it("with the tokens, the compaction figure still decides: 12% of the window at 95% of compaction holds, 45% at 30% takes the row", () => {
+    const s24 = poolSeat("build.dev-1-s24");
+    writeSidecar(s24.session, claudeSample(s24.session, { version: "2.1.336", usedPercentage: 95, totalInputTokens: 120_000 }));
+    const over = readState().slots.find((s) => s.sessionName === s24.session)!;
+    expect(over.context).toEqual({ usedPercentage: 95, sampledAt: SAMPLED_AT });
+    expect(seatPoolContextOver(spec, over, T0)).toBe(true);
+    expect(seatPoolCanReceive(spec, over, T0)).toBeNull();
+    expect(dispatches(planSeatPool(spec, readState(), T0, 120_000).intents)).toEqual([]);
+    // The full window past the limit, the compaction figure under it (synthetic, only to tell the two numbers apart):
+    // the compaction figure frees the slot.
+    writeSidecar(s24.session, claudeSample(s24.session, { version: "2.1.336", usedPercentage: 30, totalInputTokens: 450_000 }));
+    const under = readState().slots.find((s) => s.sessionName === s24.session)!;
+    expect(under.context).toEqual({ usedPercentage: 30, sampledAt: SAMPLED_AT });
+    expect(seatPoolCanReceive(spec, under, T0)).toBe("free");
     expect(dispatches(planSeatPool(spec, readState(), T0, 120_000).intents)).toEqual([
       { kind: "dispatch", qitemId: "qitem-T-035222", from: MODEL, slotId: s24.slotId },
     ]);
   });
 
-  it("with the tokens, the full-window figure alone decides: 12% (compaction 95%) takes the row, 45% (compaction 30%) holds it", () => {
+  it("before 2.1.336 the sample's own figure is the reading; an unknown sample gives none", () => {
+    expect(forkSeatPoolContextReading({ availability: "known", usedPercentage: 45, compactionUsedPercentage: null, sampledAt: SAMPLED_AT }))
+      .toEqual({ usedPercentage: 45, sampledAt: SAMPLED_AT });
+    expect(forkSeatPoolContextReading({ availability: "unknown", usedPercentage: 45, compactionUsedPercentage: 85, sampledAt: SAMPLED_AT })).toBeNull();
     const s24 = poolSeat("build.dev-1-s24");
-    // The compaction figure past the limit, the full window under it: free.
-    writeSidecar(s24.session, claudeSample(s24.session, { version: "2.1.336", usedPercentage: 95, totalInputTokens: 120_000 }));
-    const under = readState().slots.find((s) => s.sessionName === s24.session)!;
-    expect(under.context).toEqual({ usedPercentage: 12, sampledAt: SAMPLED_AT });
-    expect(seatPoolCanReceive(spec, under, T0)).toBe("free");
-    expect(dispatches(planSeatPool(spec, readState(), T0, 120_000).intents)).toEqual([
-      { kind: "dispatch", qitemId: "qitem-T-035222", from: MODEL, slotId: s24.slotId },
-    ]);
-    // The full window past the limit; a compaction figure under it (synthetic, only to tell the two numbers apart) does
-    // not free the slot.
-    writeSidecar(s24.session, claudeSample(s24.session, { version: "2.1.336", usedPercentage: 30, totalInputTokens: 450_000 }));
-    const over = readState().slots.find((s) => s.sessionName === s24.session)!;
-    expect(over.context).toEqual({ usedPercentage: 45, sampledAt: SAMPLED_AT });
-    expect(seatPoolContextOver(spec, over, T0)).toBe(true);
-    expect(seatPoolCanReceive(spec, over, T0)).toBeNull();
-    expect(dispatches(planSeatPool(spec, readState(), T0, 120_000).intents)).toEqual([]);
+    writeSidecar(s24.session, claudeSample(s24.session, { version: "2.1.335", usedPercentage: 45 }));
+    const view = readState().slots.find((s) => s.sessionName === s24.session)!;
+    expect(view.context).toEqual({ usedPercentage: 45, sampledAt: SAMPLED_AT });
+    expect(seatPoolCanReceive(spec, view, T0)).toBeNull();
   });
 });

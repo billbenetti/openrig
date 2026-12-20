@@ -4,6 +4,7 @@ import type Database from "better-sqlite3";
 import type { StopPrecondition } from "./seat-lifecycle-service.js";
 import type { ArbitratedSeatState } from "./activity-taxonomy.js";
 import { deriveCanonicalSessionName } from "./session-name.js";
+import { compactionBasisPercentage, type ContextUsage } from "./context-usage-store.js";
 import { hasOtherSeatHistory, physicalSessionName, resolveCurrentSessionAddress } from "./session-registry.js";
 import type { WatchdogJob } from "./watchdog-jobs-repository.js";
 import { parseWatchdogSpec, watchdogJobTarget } from "./watchdog-policy-engine.js";
@@ -342,6 +343,18 @@ export interface ForkSeatPoolStateReaderDeps {
    *  T-018090), asked for each seat the pool added with the open rows read for it; null when nothing holds it. Absent: no
    *  seat is ever held (the plan then asks a refusing seat again each tick, the head-of-line block). */
   releaseRefusedUntilMs?(jobId: string, slot: { slotId: number; nodeId: string | null; openRows: number }): number | null;
+}
+
+/** The reading the pool's context gate gets from a seat's sidecar (startup.ts contextUsage), null unless it reads as
+ *  known. The percentage is the one that predicts losing context, as the upstream's compaction readers take it
+ *  (compactionBasisPercentage, #4002/#4446): from Claude Code 2.1.336 the status line's used_percentage counts against
+ *  the auto-compact window and is kept apart as compactionUsedPercentage; usedPercentage is then the full window, or
+ *  null without the token counts. It is the same number the Billverso's orchestration gate (portao._contexto) and the
+ *  autoscale (contexto-dos-slots) read from the sidecar, so context_limit_percent keeps its meaning across the port
+ *  (T-035222). */
+export function forkSeatPoolContextReading(usage: Pick<ContextUsage, "availability" | "usedPercentage" | "compactionUsedPercentage" | "sampledAt">):
+  { usedPercentage: number | null; sampledAt: string | null } | null {
+  return usage.availability === "known" ? { usedPercentage: compactionBasisPercentage(usage), sampledAt: usage.sampledAt ?? null } : null;
 }
 
 /** The view's `context` (T-012383), only for a reading with a percentage and a time. */
