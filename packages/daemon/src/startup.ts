@@ -219,7 +219,6 @@ import { launchStatusIsRunning } from "./domain/restore-orchestrator.js";
 import { resolveEscalationOwner } from "./domain/escalation-owner.js";
 import { deriveUsageLimitPools } from "./domain/provider/provider-signals.js";
 import { SeatPoolUsageLimitMemory } from "./domain/seat-pool-usage-limit.js";
-import { resolveWakeRetryIntervalSeconds } from "./domain/queue-wake-ladder.js";
 import { SeatLifecycleService } from "./domain/seat-lifecycle-service.js";
 import { convergeOp } from "./domain/topology-converge.js";
 import { reserveOperation } from "./domain/operation-correlation.js";

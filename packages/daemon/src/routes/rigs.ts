@@ -18,6 +18,7 @@ import {
   getNodeInventoryWithContext,
   attachAgentActivity,
   attachTerminalActivityAndWork,
+  readAssignedWorkBySession,
 } from "../domain/node-inventory.js";
 import { projectionLane } from "../domain/projection-lane.js";
 import { readOffLoop } from "../domain/read-off-loop.js";

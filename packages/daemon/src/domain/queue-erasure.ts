@@ -298,9 +298,6 @@ class Statements {
   count(sql: string, params: Record<string, unknown>): number {
     return (this.get(sql).get(params) as { n: number }).n;
   }
-  hasColumn(table: string, column: string): boolean {
-    return (this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).some((c) => c.name === column);
-  }
   /** The reply-link note condition for a transition table of this database (#4345). */
   replyLinkedNote(table: string): string {
     return replyLinkedNoteSqlFor(this.db, table, table);
