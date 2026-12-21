@@ -25,6 +25,7 @@ import { WatchdogHistoryLog, type WatchdogHistoryEntry } from "../src/domain/wat
 import { parseWatchdogSpec, watchdogJobTarget } from "../src/domain/watchdog-policy-engine.js";
 import type { HostSample } from "../src/domain/launch-budget.js";
 import {
+  readForkSeatPoolBusyCandidates,
   readForkSeatPoolState,
   ForkSeatPoolExecutor,
   forkSeatPoolQueueEffects,
@@ -42,7 +43,16 @@ import {
   type SeatPoolState,
 } from "../src/domain/policies/fork-seat-pool.js";
 import type { Policy, PolicyJob } from "../src/domain/policies/types.js";
-import { readSeatPoolBusySessions, seatPoolBusyCommand, seatPoolBusyProcess, type BusyProcessRow } from "../src/domain/seat-pool-busy.js";
+import {
+  readProcSeatEnvironment,
+  readProcTmuxPane,
+  readSeatPoolBusySessions,
+  seatPoolBusyCommand,
+  seatPoolBusyFromProcess,
+  seatPoolBusyProcess,
+  type BusyProcessRow,
+  type SeatPoolProcessSeat,
+} from "../src/domain/seat-pool-busy.js";
 import {
   seatPoolHeldByProcess,
   seatPoolReceives,
@@ -837,6 +847,8 @@ describe("T-006090: the daemon's wiring (startup.ts, read as text as seat-pool-c
     expect(startup).toContain("return readForkSeatPoolBusyCandidates(job.spec, readPoolState(job, usageLimited).slots, Date.now(), {");
     expect(startup).toContain("panes: () => tmuxAdapter.listAllPanePids(),");
     expect(startup).toContain("processPane: processTmuxPane,");
+    // T-035969: the TMUX_PANE and the OPENRIG_SESSION_NAME in one read of the environment
+    expect(startup).toContain("processSeat: processSeatEnvironment,");
     expect(startup).toContain("readFile: (path: string) => fs.promises.readFile(path, \"latin1\"),");
     expect(startup).not.toContain("readFileSync(`/proc/${pid}/environ`");
     // The executor's own reader has no busy map: its recheck reads through busySessions.
@@ -972,5 +984,125 @@ describe("T-007527: the demand command's slots carry held: \"busy\" only for the
     await h.tickAt(1);
     expect(h.busyReads).toBe(0);
     expect(slotOf(a.session)).toEqual({ session: a.session, phase: "live", receives: "free" });
+  });
+});
+
+
+// ---------------------------------------------------------------------------------------------------------------
+// T-035969 (b): a parked seat's work in a systemd unit (no TMUX_PANE, its OPENRIG_SESSION_NAME) holds it
+// ---------------------------------------------------------------------------------------------------------------
+describe("T-035969: busy also by OPENRIG_SESSION_NAME, only for the parked seats (sessionNameSeats)", () => {
+  const NOW = Date.parse("2026-12-21T02:00:00.000Z");
+  const at = (minutesAgo: number) => new Date(NOW - minutesAgo * 60_000).toISOString();
+  /** The seat's pane (a login shell with its runtime, the occupant, started `occupantAgoMin` ago) and a suite-flock in a
+   *  systemd unit (its parent is the user's systemd, outside every pane), started `unitAgoMin` ago. */
+  const host = (opts: { occupantAgoMin?: number; unitAgoMin?: number } = {}) => {
+    const { occupantAgoMin = 60, unitAgoMin = 30 } = opts;
+    const rows: BusyProcessRow[] = [
+      { pid: 100, ppid: 1, command: "/bin/bash -l", startedAt: at(600) },
+      { pid: 101, ppid: 100, command: "claude", startedAt: at(occupantAgoMin) },
+      { pid: 400, ppid: 1, command: "/usr/lib/systemd/systemd --user", startedAt: at(6000) },
+      { pid: 500, ppid: 400, command: "/bin/bash /home/x/bin/suite-flock nice -n 10 python3 -I -m pytest -q t.py", startedAt: at(unitAgoMin) },
+    ];
+    return rows;
+  };
+  const deps = (rows: BusyProcessRow[], seat: Record<number, SeatPoolProcessSeat | null>) => ({
+    processes: async () => rows,
+    panes: async () => [{ paneId: "%1", panePid: 100, session: "a@r", active: true }],
+    paneOf: (s: string) => ({ paneId: "%1", tmuxSession: s }),
+    processSeat: async (pid: number) => seat[pid] ?? null,
+    nowMs: () => NOW,
+  });
+  const UNIT = { tmuxPane: null, sessionName: "a@r" };
+
+  it("a unit's process with the seat's OPENRIG_SESSION_NAME and no TMUX_PANE holds the parked seat, as a process found", async () => {
+    const read = await readSeatPoolBusySessions(["a@r"], PROGRAMS, deps(host(), { 500: UNIT }), { sessionNameSeats: ["a@r"] });
+    expect(read.get("a@r")).toBe("suite-flock (pid 500, OPENRIG_SESSION_NAME a@r)");
+    expect(seatPoolBusyFromProcess(read.get("a@r"))).toBe(true);
+  });
+
+  it("a seat not in sessionNameSeats (a free one, for now) is not held by it; without processSeat nothing is read so either", async () => {
+    expect((await readSeatPoolBusySessions(["a@r"], PROGRAMS, deps(host(), { 500: UNIT }))).get("a@r")).toBeNull();
+    const { processSeat: _, ...paneOnly } = deps(host(), { 500: UNIT });
+    const read = await readSeatPoolBusySessions(["a@r"], PROGRAMS, { ...paneOnly, processPane: async () => null }, { sessionNameSeats: ["a@r"] });
+    expect(read.get("a@r")).toBeNull();
+  });
+
+  it("an orphan above busy_orphan_max_age_s does not hold the seat", async () => {
+    const read = await readSeatPoolBusySessions(["a@r"], PROGRAMS, deps(host({ unitAgoMin: 30 }), { 500: UNIT }), {
+      sessionNameSeats: ["a@r"], orphanMaxAgeSeconds: 600,
+    });
+    expect(read.get("a@r")).toBeNull();
+  });
+
+  it("a unit started before the pane's occupant (it outlived a --fresh) is not this occupant's work", async () => {
+    const read = await readSeatPoolBusySessions(["a@r"], PROGRAMS, deps(host({ occupantAgoMin: 20, unitAgoMin: 30 }), { 500: UNIT }), {
+      sessionNameSeats: ["a@r"],
+    });
+    expect(read.get("a@r")).toBeNull();
+  });
+
+  it("a process with a TMUX_PANE goes by its pane, not by the name: another seat's pane holds nothing here", async () => {
+    const read = await readSeatPoolBusySessions(["a@r"], PROGRAMS, deps(host(), { 500: { tmuxPane: "%9", sessionName: "a@r" } }), {
+      sessionNameSeats: ["a@r"],
+    });
+    expect(read.get("a@r")).toBeNull();
+    const other = await readSeatPoolBusySessions(["a@r"], PROGRAMS, deps(host(), { 500: { tmuxPane: null, sessionName: "b@r" } }), {
+      sessionNameSeats: ["a@r"],
+    });
+    expect(other.get("a@r")).toBeNull();
+  });
+
+  it("readProcSeatEnvironment reads both variables in one read; readProcTmuxPane keeps its answer", async () => {
+    const io = (environ: string) => ({ readFile: async () => environ, ownerUid: async () => 1000, uid: 1000 });
+    const both = io(["HOME=/h", "TMUX_PANE=%3", "OPENRIG_SESSION_NAME=a@r", ""].join("\0"));
+    expect(await readProcSeatEnvironment(7, both)).toEqual({ tmuxPane: "%3", sessionName: "a@r" });
+    expect(await readProcTmuxPane(7, both)).toBe("%3");
+    const unit = io(["OPENRIG_SESSION_NAME=a@r", "INVOCATION_ID=x", ""].join("\0"));
+    expect(await readProcSeatEnvironment(7, unit)).toEqual({ tmuxPane: null, sessionName: "a@r" });
+    expect(await readProcTmuxPane(7, unit)).toBeNull();
+    const gone = { readFile: async () => { throw Object.assign(new Error("gone"), { code: "ENOENT" }); }, ownerUid: async () => 1000, uid: 1000 };
+    expect(await readProcSeatEnvironment(7, gone)).toBeNull();
+  });
+});
+
+describe("T-035969: the executor's busy read passes only the parked seats as sessionNameSeats", () => {
+  let h: Harness;
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    h = new Harness();
+  });
+  afterEach(async () => {
+    await h.executor.stop();
+    h.db.close();
+    vi.useRealTimers();
+  });
+
+  it("a parked seat with a unit of its own is busy by its OPENRIG_SESSION_NAME; a free one with the same is not (only the parked, for now)", async () => {
+    h.register({ ...BASE, max: 2, ...HEAVY });
+    const p = h.poolSeat("dev.impl-s1", "background");
+    const f = h.poolSeat("dev.impl-s2", "idle");
+    await h.park(p, { gate: "external:ci-x" });
+    const state = h.state();
+    expect(seatPoolCanReceive(h.spec(), state.slots.find((s) => s.sessionName === p.session)!, h.nowMs)).toBe("parked");
+    expect(seatPoolCanReceive(h.spec(), state.slots.find((s) => s.sessionName === f.session)!, h.nowMs)).toBe("free");
+    const recent = new Date(h.nowMs - 600_000).toISOString();
+    const rows: BusyProcessRow[] = [
+      { pid: 100, ppid: 1, command: "claude", startedAt: new Date(h.nowMs - 7_200_000).toISOString() },
+      { pid: 200, ppid: 1, command: "claude", startedAt: new Date(h.nowMs - 7_200_000).toISOString() },
+      { pid: 500, ppid: 1, command: "suite-flock nice -n 10 pytest", startedAt: recent },
+      { pid: 600, ppid: 1, command: "congelar-eval --x", startedAt: recent },
+    ];
+    const seat: Record<number, SeatPoolProcessSeat> = { 500: { tmuxPane: null, sessionName: p.session }, 600: { tmuxPane: null, sessionName: f.session } };
+    const read = await readForkSeatPoolBusyCandidates(h.spec(), state.slots, h.nowMs, {
+      processes: async () => rows,
+      panes: async () => [{ paneId: "%1", panePid: 100, session: p.session, active: true }, { paneId: "%2", panePid: 200, session: f.session, active: true }],
+      paneOf: (s) => ({ paneId: s === p.session ? "%1" : "%2", tmuxSession: s }),
+      processSeat: async (pid) => seat[pid] ?? null,
+      nowMs: () => h.nowMs,
+    });
+    expect(read!.get(p.session)).toBe(`suite-flock (pid 500, OPENRIG_SESSION_NAME ${p.session})`);
+    expect(read!.get(f.session)).toBeNull();
   });
 });

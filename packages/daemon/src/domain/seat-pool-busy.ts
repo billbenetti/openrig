@@ -158,10 +158,21 @@ export interface SeatPoolBusyReadDeps {
    *  none, when the process is gone or when it is not one a seat could own (another user's); rejects when it could not
    *  be read, which holds every seat it could belong to. Absent: a process that left the pane's tree is not looked for. */
   processPane?(pid: number): Promise<string | null>;
+  /** T-035969: the TMUX_PANE and the OPENRIG_SESSION_NAME a process inherited, in one read of its environment, as
+   *  processPane reads (null when the process is gone or another user's; rejects when it could not be read). Used in
+   *  place of processPane when present: a process a seat started in a systemd unit has no TMUX_PANE (the unit is no
+   *  child of the pane and does not inherit it) but carries the seat's OPENRIG_SESSION_NAME. */
+  processSeat?(pid: number): Promise<SeatPoolProcessSeat | null>;
   /** The host's process table; rejects when it cannot be read. */
   processes(): Promise<readonly BusyProcessRow[]>;
   /** The clock for a process's age. Default: Date.now. */
   nowMs?(): number;
+}
+
+/** What a process inherited that tells which seat it is: its TMUX_PANE and its OPENRIG_SESSION_NAME (null when absent). */
+export interface SeatPoolProcessSeat {
+  tmuxPane: string | null;
+  sessionName: string | null;
 }
 
 /** How long one read (the table, the panes, an environment) may take before it counts as failed. */
@@ -191,9 +202,21 @@ export interface ProcEnvironmentIo {
  * could belong to.
  */
 export async function readProcTmuxPane(pid: number, io: ProcEnvironmentIo, root = "/proc"): Promise<string | null> {
+  return (await readProcSeatEnvironment(pid, io, root))?.tmuxPane ?? null;
+}
+
+/**
+ * T-035969: the TMUX_PANE and the OPENRIG_SESSION_NAME a process inherited, from one read of `<root>/<pid>/environ`,
+ * with readProcTmuxPane's rules: null when the process is gone or another user's; any other failure rejects.
+ */
+export async function readProcSeatEnvironment(pid: number, io: ProcEnvironmentIo, root = "/proc"): Promise<SeatPoolProcessSeat | null> {
   try {
-    const found = (await io.readFile(`${root}/${pid}/environ`)).split("\0").find((entry) => entry.startsWith("TMUX_PANE="));
-    return found ? found.slice("TMUX_PANE=".length) : null;
+    const entries = (await io.readFile(`${root}/${pid}/environ`)).split("\0");
+    const value = (name: string) => {
+      const found = entries.find((entry) => entry.startsWith(`${name}=`));
+      return found ? found.slice(name.length + 1) : null;
+    };
+    return { tmuxPane: value("TMUX_PANE"), sessionName: value("OPENRIG_SESSION_NAME") };
   } catch (error) {
     const code = (error as { code?: string }).code;
     if (code === "ENOENT" || code === "ESRCH") return null;
@@ -219,7 +242,8 @@ export async function readProcTmuxPane(pid: number, io: ProcEnvironmentIo, root 
 const pendingReads = new WeakMap<object, { count: number; waiters: Array<() => void> }>();
 
 /**
- * Whether a busy reason names a process the read found (`<program> (pid <n>)` or `<program> (pid <n>, TMUX_PANE <p>)`)
+ * Whether a busy reason names a process the read found (`<program> (pid <n>)`, `<program> (pid <n>, TMUX_PANE <p>)` or,
+ * T-035969, `<program> (pid <n>, OPENRIG_SESSION_NAME <seat>)`)
  * rather than a failure to read (the table, the panes, the seat's pane, an environment, pending reads). The planner
  * counts only the first as occupied (T-006251 S6): a failed read holds the seat back from a row but grows nothing.
  */
@@ -231,7 +255,7 @@ export function seatPoolBusyFromProcess(reason: string | null | undefined): bool
 /** The program a busy reason names when it names a process the read found (seatPoolBusyFromProcess); null for a failed
  *  read or no reason. */
 export function seatPoolBusyProgram(reason: string | null | undefined): string | null {
-  const match = reason ? /^(\S+) \(pid \d+(, TMUX_PANE \S+)?\)$/.exec(reason) : null;
+  const match = reason ? /^(\S+) \(pid \d+(, (?:TMUX_PANE|OPENRIG_SESSION_NAME) \S+)?\)$/.exec(reason) : null;
   return match ? match[1]! : null;
 }
 
@@ -301,6 +325,10 @@ export interface SeatPoolBusyReadOptions {
    *  .ignore_busy_processes): any other matching process, an unread shell or a failed read is said first, so a reason
    *  that names one of these says that nothing but them was found. Whether the seat is busy does not change. */
   lastPrograms?: readonly string[];
+  /** T-035969: the seats a matching process outside every pane's tree, with no TMUX_PANE, holds by the
+   *  OPENRIG_SESSION_NAME it inherited (a seat's work in a systemd unit), with the age and occupant rules of an orphan
+   *  by its TMUX_PANE. Only these are read so (the parked ones, for now); absent or empty: none. */
+  sessionNameSeats?: readonly string[];
 }
 
 /**
@@ -319,8 +347,9 @@ export async function readSeatPoolBusySessions(
   sessions: readonly string[], programs: readonly string[], deps: SeatPoolBusyReadDeps,
   options: SeatPoolBusyReadOptions | number = {},
 ): Promise<Map<string, string | null>> {
-  const { timeoutMs = SEAT_POOL_BUSY_READ_TIMEOUT_MS, orphanMaxAgeSeconds = SEAT_POOL_BUSY_ORPHAN_MAX_AGE_S, lastPrograms = [] } =
+  const { timeoutMs = SEAT_POOL_BUSY_READ_TIMEOUT_MS, orphanMaxAgeSeconds = SEAT_POOL_BUSY_ORPHAN_MAX_AGE_S, lastPrograms = [], sessionNameSeats = [] } =
     typeof options === "number" ? { timeoutMs: options } : options;
+  const bySessionName = new Set(sessionNameSeats);
   // T-016495: the programs said first; with no lastPrograms, all of them, and the read is the one from before
   const last = new Set(lastPrograms.filter((program) => programs.includes(program)));
   const first = programs.filter((program) => !last.has(program));
@@ -345,10 +374,17 @@ export async function readSeatPoolBusySessions(
   // pane's, found by seatPoolBusyProcess), with the pane each inherited, read once for every seat, a few at a time,
   // each within the timeout. A process gone or with no TMUX_PANE belongs to no seat; one whose environment could not be
   // read could be any seat's (S1).
-  let byPane: Promise<{ byPane: Map<string, number[]>; unread: string | null; unreadShells: Map<string, number[]> }> | null = null;
+  let byPane: Promise<{ byPane: Map<string, number[]>; bySession: Map<string, number[]>; unread: string | null; unreadShells: Map<string, number[]> }> | null = null;
+  // T-035969: one read of the environment says both (processSeat); without it, the TMUX_PANE alone (processPane)
+  const processPane = deps.processPane;
+  const readSeat: ((pid: number) => Promise<SeatPoolProcessSeat | null>) | null = deps.processSeat
+    ? deps.processSeat
+    : processPane ? async (pid) => { const pane = await processPane(pid); return pane === null ? null : { tmuxPane: pane, sessionName: null }; } : null;
+  const readerKey: object | undefined = deps.processSeat ?? deps.processPane;
   const matchingByPane = () => byPane ??= (async () => {
     const found = new Map<string, number[]>();
-    if (!deps.processPane) return { byPane: found, unread: null, unreadShells: new Map<string, number[]>() };
+    const bySession = new Map<string, number[]>();
+    if (!readSeat || !readerKey) return { byPane: found, bySession, unread: null, unreadShells: new Map<string, number[]>() };
     const underPanes = new Set<number>();
     const children = new Map<number, number[]>();
     for (const row of rows) if (row.pid !== row.ppid) children.set(row.ppid, [...(children.get(row.ppid) ?? []), row.pid]);
@@ -377,8 +413,8 @@ export async function readSeatPoolBusySessions(
     // new read starts and the rest count as not read; at most SEAT_POOL_BUSY_ENV_CONCURRENCY reads stay pending, and
     // the whole read takes at most `timeoutMs`.
     const deadline = Date.now() + timeoutMs;
-    let pending = pendingReads.get(deps.processPane);
-    if (!pending) pendingReads.set(deps.processPane, pending = { count: 0, waiters: [] });
+    let pending = pendingReads.get(readerKey);
+    if (!pending) pendingReads.set(readerKey, pending = { count: 0, waiters: [] });
     const inFlight = pending;
     const read = await limited(matching.map((row) => async () => {
       // S9: the reads still running (this call's, a concurrent call's, or an earlier call's past its deadline) hold
@@ -404,11 +440,12 @@ export async function readSeatPoolBusySessions(
         return { pid: row.pid, error: `the environments took over ${timeoutMs} ms` };
       }
       try {
-        const started = deps.processPane!(row.pid);
+        const started = readSeat(row.pid);
         inFlight.count += 1;
         const done = () => { inFlight.count -= 1; inFlight.waiters.shift()?.(); };
         started.then(done, done);
-        return { pid: row.pid, pane: await within(started, left, `the environment of pid ${row.pid}`) };
+        const seat = await within(started, left, `the environment of pid ${row.pid}`);
+        return { pid: row.pid, pane: seat?.tmuxPane ?? null, session: seat?.sessionName ?? null };
       } catch (error) {
         // A processPane that throws before its read starts (synchronously) frees the turn it was handed (lens, T-007205)
         if (inFlight.count < SEAT_POOL_BUSY_ENV_CONCURRENCY) inFlight.waiters.shift()?.();
@@ -425,13 +462,21 @@ export async function readSeatPoolBusySessions(
         unread ??= `environment of pid ${entry.pid} not read: ${why}`;
         continue;
       }
-      if (!entry.pane) continue;
+      if (!entry.pane) {
+        // T-035969: a matching process with no TMUX_PANE (a systemd unit's) holds the seat its OPENRIG_SESSION_NAME names
+        if (!shell && entry.session && bySessionName.has(entry.session)) {
+          const list = bySession.get(entry.session);
+          if (list) list.push(entry.pid);
+          else bySession.set(entry.session, [entry.pid]);
+        }
+        continue;
+      }
       const into = shell ? unreadShells : found;
       const list = into.get(entry.pane);
       if (list) list.push(entry.pid);
       else into.set(entry.pane, [entry.pid]);
     }
-    return { byPane: found, unread, unreadShells };
+    return { byPane: found, bySession, unread, unreadShells };
   })();
   for (const session of sessions) {
     let pane: SeatPoolPane | undefined;
@@ -454,7 +499,7 @@ export async function readSeatPoolBusySessions(
       continue;
     }
     const lastUnder = last.size > 0 ? seatPoolBusyProcess(rows, pane.panePid, programs) : null;
-    const { byPane: found, unread, unreadShells } = await matchingByPane();
+    const { byPane: found, bySession, unread, unreadShells } = await matchingByPane();
     const occupantMs = seatPoolPaneOccupantMs(rows, pane.panePid);
     const holds = (pid: number) => {
       const started = startedMs(byPid.get(pid));
@@ -467,6 +512,14 @@ export async function readSeatPoolBusySessions(
       busy.set(session, `${seatPoolBusyCommand(byPid.get(left)!.command, programs)} (pid ${left}, TMUX_PANE ${pane.paneId})`);
       continue;
     }
+    // T-035969: the seat's work in a systemd unit (no TMUX_PANE, its OPENRIG_SESSION_NAME), same age and occupant rules:
+    // the units outlive a --fresh, and one the occupant before started is not this one's
+    const units = bySessionName.has(session) ? (bySession.get(session) ?? []).filter(holds) : [];
+    const unit = units.find((pid) => !last.has(seatPoolBusyCommand(byPid.get(pid)!.command, programs)!));
+    if (unit !== undefined) {
+      busy.set(session, `${seatPoolBusyCommand(byPid.get(unit)!.command, programs)} (pid ${unit}, OPENRIG_SESSION_NAME ${session})`);
+      continue;
+    }
     const shell = (unreadShells.get(pane.paneId) ?? []).find(holds);
     if (shell !== undefined) {
       busy.set(session, `command line of pid ${shell} not read (${byPid.get(shell)!.command.trim()}, TMUX_PANE ${pane.paneId})`);
@@ -474,8 +527,10 @@ export async function readSeatPoolBusySessions(
     }
     const failed = unread ?? seatPoolUnreadInTree(rows, pane.panePid, programs);
     const lastLeft = orphans[0];
+    const lastUnit = units[0];
     busy.set(session, failed ?? lastUnder
-      ?? (lastLeft !== undefined ? `${seatPoolBusyCommand(byPid.get(lastLeft)!.command, programs)} (pid ${lastLeft}, TMUX_PANE ${pane.paneId})` : null));
+      ?? (lastLeft !== undefined ? `${seatPoolBusyCommand(byPid.get(lastLeft)!.command, programs)} (pid ${lastLeft}, TMUX_PANE ${pane.paneId})` : null)
+      ?? (lastUnit !== undefined ? `${seatPoolBusyCommand(byPid.get(lastUnit)!.command, programs)} (pid ${lastUnit}, OPENRIG_SESSION_NAME ${session})` : null));
   }
   return busy;
 }
