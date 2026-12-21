@@ -461,11 +461,13 @@ const FREE_MOVE_REASON = /^seat pool (\S+): .+ had not taken it; .+ was free$/s;
 
 /** One of the pool's moves of a row to a seat, free or parked, read from the queue, and how it ended: `refusedAt` when
  *  the seat gave the row back to the model as a refusal (untaken, or taken and handed back with a give-back tag:
- *  seatPoolMovesOf), else null. */
+ *  seatPoolMovesOf), else null; `givenAwayAt` when the seat, got the row as parked, handed it on untaken to anyone (the
+ *  model, the lead who opened it, another seat), else null (T-035969). */
 interface SeatPoolRowMove {
   seat: string;
   parked: boolean;
   refusedAt: string | null;
+  givenAwayAt: string | null;
 }
 
 /**
@@ -506,7 +508,7 @@ function seatPoolMovesOf(ctx: SeatPoolRefusalContext, qitemId: string): SeatPool
         const seat = new Set(ctx.addressesOf(to));
         const parked = PARKED_MOVE_REASON.test(reason);
         if ((!parked && !FREE_MOVE_REASON.test(reason)) || seat.size === 0) { open = null; continue; }
-        const move: SeatPoolRowMove = { seat: to, parked, refusedAt: null };
+        const move: SeatPoolRowMove = { seat: to, parked, refusedAt: null, givenAwayAt: null };
         moves.push(move);
         open = { move, seat, taken: false };
         continue;
@@ -524,6 +526,10 @@ function seatPoolMovesOf(ctx: SeatPoolRefusalContext, qitemId: string): SeatPool
       if (t.closure_target !== null && ctx.modelAddresses.has(t.closure_target) && (!open.taken || givenBackTagged(ctx, qitemId))) {
         open.move.refusedAt = t.ts;
       }
+      // T-035969 (the loop's safety net): a parked seat that hands the row on untaken, to anyone, did not take it either;
+      // a handoff to the lead who opened it is no refusal of the row (refusedBy), but the seat is held from new rows by
+      // its parked refusal (parkedRefusalOf), as when it gives one back to the model.
+      if (open.move.parked && !open.taken) open.move.givenAwayAt = t.ts;
       open = null;
     }
   }
@@ -534,7 +540,9 @@ function seatPoolMovesOf(ctx: SeatPoolRefusalContext, qitemId: string): SeatPool
  * A seat's parked refusal (SeatPoolSlotView.parkedRefusal): the pool's latest move of a row to the seat (`moves`,
  * newest first, from the job's history) was made as parked, and, on the queue, that move of the row to that seat
  * (seatPoolMovesOf; a seat gets a row as parked at most once, since refusedBy keeps it from the seat while parked) ended
- * with the seat giving it straight back less than `cooldownSeconds` ago. Only the latest move counts: a row the seat took
+ * with the seat giving it straight back, or handing it on untaken to anyone (givenAwayAt, T-035969: a seat that hands
+ * its rows to the lead who opened them, who sends them back to the model, made a loop no refusal stopped), less than
+ * `cooldownSeconds` ago. Only the latest move counts: a row the seat took
  * since ends the refusal before it. Read from the job's history and the queue, so a restart of the daemon keeps it.
  * Null: no such refusal.
  */
@@ -544,8 +552,9 @@ function parkedRefusalOf(
   const latest = moves.find((move) => move.to === sessionName);
   if (!latest || latest.mode !== "parked") return null;
   const move = seatPoolMovesOf(ctx, latest.qitemId).filter((m) => m.seat === sessionName && m.parked).at(-1);
-  if (!move || move.refusedAt === null || !(nowMs - Date.parse(move.refusedAt) < cooldownSeconds * 1000)) return null;
-  return { at: move.refusedAt, openRowIds: latest.openRowIds };
+  const at = move?.refusedAt ?? move?.givenAwayAt ?? null;
+  if (at === null || !(nowMs - Date.parse(at) < cooldownSeconds * 1000)) return null;
+  return { at, openRowIds: latest.openRowIds };
 }
 
 /** The pool's seats that refused this row (it came back to the model by a reroute) or a row it succeeds by handoff
@@ -672,8 +681,11 @@ export function readForkSeatPoolBusyCandidates(
   const candidates = slots.filter((slot) => seatPoolCanReceive(spec, slot, nowMs) !== null
     || seatPoolLongGateRows(spec, { ...slot, busyProcess: null }, nowMs) !== null
     || seatPoolHeldByContext(spec, slot, nowMs)).map((slot) => slot.sessionName);
+  // T-035969: a parked seat is held by its work in a systemd unit too (OPENRIG_SESSION_NAME); the free ones, not yet
+  const parked = slots.filter((slot) => seatPoolCanReceive(spec, slot, nowMs) === "parked").map((slot) => slot.sessionName);
   return readSeatPoolBusySessions(candidates, programs, deps, {
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    ...(parked.length > 0 ? { sessionNameSeats: parked } : {}),
     // T-016495: a reason that names an ignored program then says nothing else holds the seat (seatPoolLongGateBusy)
     ...(spec.returnLongGates?.ignoreBusyProcesses ? { lastPrograms: spec.returnLongGates.ignoreBusyProcesses } : {}),
     ...(spec.dispatchToParked?.busyOrphanMaxAgeSeconds !== undefined ? { orphanMaxAgeSeconds: spec.dispatchToParked.busyOrphanMaxAgeSeconds } : {}),
