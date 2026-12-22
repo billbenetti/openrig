@@ -241,6 +241,14 @@ export async function readProcSeatEnvironment(pid: number, io: ProcEnvironmentIo
  *  and keeps a libuv thread, so it counts against the next read too (T-006251 S9). */
 const pendingReads = new WeakMap<object, { count: number; waiters: Array<() => void> }>();
 
+/** T-037303: what each live process inherited, per reader, once its environment was read: it does not change while the
+ *  process runs the same command, so no step reads it again. Reading them all on every step, 2 at a time under one
+ *  deadline, never ended with a few hundred queued suite-flock and a slow event loop, and one left unread holds every
+ *  seat. A pid is that process only with the same start and command line (a pid used again, an exec with another
+ *  environment); a row with no start is read every time. Only a read that answered is kept: a failure, or a process gone,
+ *  is asked again. */
+const knownSeats = new WeakMap<object, Map<number, { startedAt: string; command: string; seat: SeatPoolProcessSeat }>>();
+
 /**
  * Whether a busy reason names a process the read found (`<program> (pid <n>)`, `<program> (pid <n>, TMUX_PANE <p>)` or,
  * T-035969, `<program> (pid <n>, OPENRIG_SESSION_NAME <seat>)`)
@@ -416,10 +424,19 @@ export async function readSeatPoolBusySessions(
     let pending = pendingReads.get(readerKey);
     if (!pending) pendingReads.set(readerKey, pending = { count: 0, waiters: [] });
     const inFlight = pending;
+    const remembered = knownSeats.get(readerKey) ?? new Map<number, { startedAt: string; command: string; seat: SeatPoolProcessSeat }>();
+    knownSeats.set(readerKey, remembered);
+    for (const pid of remembered.keys()) if (!byPid.has(pid)) remembered.delete(pid);
+    const knownSeatOf = (row: BusyProcessRow): SeatPoolProcessSeat | null => {
+      const entry = remembered.get(row.pid);
+      return entry && entry.startedAt === row.startedAt && entry.command === row.command ? entry.seat : null;
+    };
     const read = await limited(matching.map((row) => async () => {
       // S9: the reads still running (this call's, a concurrent call's, or an earlier call's past its deadline) hold
       // libuv threads: past the limit a new read waits its turn until the deadline, and then counts as not read.
-      while (inFlight.count >= SEAT_POOL_BUSY_ENV_CONCURRENCY) {
+      // T-037303: a process already known needs no turn; asked again after each wait, where an earlier read may answer.
+      let known = knownSeatOf(row);
+      while (!known && inFlight.count >= SEAT_POOL_BUSY_ENV_CONCURRENCY) {
         const left = deadline - Date.now();
         if (left <= 0) return { pid: row.pid, error: `environment reads still pending (${inFlight.count}) at the deadline` };
         let release: () => void = () => {};
@@ -431,6 +448,12 @@ export async function readSeatPoolBusySessions(
           const queued = inFlight.waiters.indexOf(release);
           if (queued >= 0) inFlight.waiters.splice(queued, 1);
         }
+        known = knownSeatOf(row);
+      }
+      if (known) {
+        // The turn it may have been handed goes on to the next waiter, as below
+        if (inFlight.count < SEAT_POOL_BUSY_ENV_CONCURRENCY) inFlight.waiters.shift()?.();
+        return { pid: row.pid, pane: known.tmuxPane, session: known.sessionName };
       }
       const left = deadline - Date.now();
       if (left <= 0) {
@@ -444,6 +467,9 @@ export async function readSeatPoolBusySessions(
         inFlight.count += 1;
         const done = () => { inFlight.count -= 1; inFlight.waiters.shift()?.(); };
         started.then(done, done);
+        // T-037303: kept even when it answers past this call's deadline, so the next call starts from there
+        const { startedAt, command } = row;
+        if (startedAt) started.then((seat) => { if (seat) remembered.set(row.pid, { startedAt, command, seat }); }, () => {});
         const seat = await within(started, left, `the environment of pid ${row.pid}`);
         return { pid: row.pid, pane: seat?.tmuxPane ?? null, session: seat?.sessionName ?? null };
       } catch (error) {
