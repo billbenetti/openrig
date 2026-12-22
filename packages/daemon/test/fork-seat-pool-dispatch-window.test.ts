@@ -78,8 +78,6 @@ class World {
   readonly model: Seat;
   jobId = "";
   readonly mode = new Map<string, Mode>();
-  /** Since when a seat's activity is as it is (its `changedAt`); IDLE_SINCE when not set. */
-  readonly changedAt = new Map<string, string>();
   /** The seats out of usage, as the pools' usage memory remembers them (startup.ts's seatPoolUsageLimitMemory). */
   limited = new Set<string>();
   /** The pool's latest busy read, as startup.ts keeps it from busyPoolSessions. */
@@ -155,7 +153,7 @@ class World {
     const mode = this.mode.get(nodeId) ?? "idle";
     return {
       seatNodeId: nodeId, activity: mode === "working" ? "running" : "idle-at-prompt", needsInput: { count: 0, reason: null },
-      needsInputEvidence: null, backgroundWork: null, decidedBy: null, seq: 1, changedAt: this.changedAt.get(nodeId) ?? IDLE_SINCE, rungs: [], lastSwap: null,
+      needsInputEvidence: null, backgroundWork: null, decidedBy: null, seq: 1, changedAt: IDLE_SINCE, rungs: [], lastSwap: null,
     } as unknown as ArbitratedSeatState;
   }
 
@@ -474,11 +472,10 @@ describe("fork seat pool: the parked-owner reminder and the pool's dispatch wind
   it("#5158: past its window a free seat the pool left without the row gives nothing back early; the hold bounds the wait.", async () => {
     const w = world({ max: 2 });
     w.poolSeat("dev.impl-s1", "working");
-    const s2 = w.poolSeat("dev.impl-s2", "idle");
+    w.poolSeat("dev.impl-s2", "idle");
     const q = await w.row(MODEL);
     // free for a whole evaluation and more (since IDLE_SINCE, 2 h ago), past the row's window
     w.nowMs = T0 + (WINDOW_S + 10) * 1000;
-    expect(w.changedAt.get(s2.nodeId)).toBeUndefined();
     expect(w.forkWindow(MODEL, [q])).toEqual([q]);
     w.nowMs = T0 + (WINDOW_S + 5 * INTERVAL_S) * 1000;
     expect(w.forkWindow(MODEL, [q])).toEqual([]);
@@ -684,9 +681,33 @@ describe("forkSeatPoolOwnedRows (pure)", () => {
     }
     expect(owned(ownedSpec({ max: 0 }), st([seat(1)], rows))).toEqual([]);
     expect(owned(ownedSpec({ max: 1 }), st([seat(1), seat(2)], rows))).toEqual(["q-1"]);
-    // within max is counted from the lowest slot number: the stopped slot 1 takes the place, slot 2 is above max
-    expect(owned(ownedSpec({ max: 1 }), st([seat(2), seat(1, { cause: "stopped" })], rows))).toEqual([]);
+    // a seat out of usage takes the place under max, so the other one is over it and leaves once free, whatever their
+    // numbers; a stopped one is reaped (seatPoolReapable) and takes none
+    expect(owned(ownedSpec({ max: 1 }), st([seat(2), seat(1, { cause: "usage_limit" })], rows))).toEqual([]);
+    expect(owned(ownedSpec({ max: 1 }), st([seat(2, { cause: "usage_limit" }), seat(1)], rows))).toEqual([]);
+    expect(owned(ownedSpec({ max: 1 }), st([seat(2), seat(1, { cause: "stopped" })], rows))).toEqual(["q-1"]);
     expect(owned(ownedSpec({ max: 1 }), st([seat(2, { cause: "stopped" }), seat(1)], rows))).toEqual(["q-1"]);
+  });
+
+  it("above max, the seats the pool retains (T-035776) don't serve and the others do, whatever their slot numbers", () => {
+    const rows = [row("q-1")];
+    const free = (slotId: number, idleSeconds: number, overrides: Partial<SeatPoolSlotView> = {}) =>
+      seat(slotId, { openRows: 0, idleSince: ago(idleSeconds), cause: "idle", ...overrides });
+    // slot 1 retained, then draining: slot 2, still working, is the seat that serves
+    expect(owned(ownedSpec({ max: 1 }), st([free(1, 3600), seat(2)], rows))).toEqual(["q-1"]);
+    expect(owned(ownedSpec({ max: 1 }), st([seat(1, { phase: "draining" }), seat(2)], rows))).toEqual(["q-1"]);
+    // the only seat in usage is the one retained: nothing serves
+    expect(owned(ownedSpec({ max: 1 }), st([free(1, 3600), seat(2, { cause: "usage_limit" })], rows))).toEqual([]);
+    // an adopted seat is never retained, so it serves
+    expect(owned(ownedSpec({ max: 1 }), st([seat(1, { adopted: true }), seat(2, { cause: "usage_limit" })], rows))).toEqual(["q-1"]);
+  });
+
+  it("a seat starting takes room under max, as in the plan: the live seat it puts over max doesn't serve", () => {
+    const rows = [row("q-1")];
+    for (const phase of ["adding", "added"] as const) {
+      expect(owned(ownedSpec({ max: 1 }), st([seat(1), seat(2, { phase })], rows))).toEqual([]);
+      expect(owned(ownedSpec({ max: 2 }), st([seat(1), seat(2, { phase })], rows))).toEqual(["q-1"]);
+    }
   });
 
   it("past its window the pool holds every row for 5 evaluations, or one cooldown_s if longer, free seat or not; one whose wait can't be read is never owned", () => {
