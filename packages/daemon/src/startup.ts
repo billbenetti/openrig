@@ -208,7 +208,7 @@ import { makeSeatPoolExecutor, readSeatPoolDispatchWindow, readSeatPoolHold, sea
 import { armSeatPoolOnLaunch, reconcileSeatPoolsAtStartup, seatPoolArming, seatPoolNotArmedText } from "./domain/seat-pool-registration.js";
 import { DeclaredWatchdogs } from "./domain/declared-watchdogs.js";
 import { runSeatPoolDispatchGuard } from "./domain/seat-pool-dispatch-guard.js";
-import { readProcTmuxPane } from "./domain/seat-pool-busy.js";
+import { readProcSeatEnvironment, readProcTmuxPane } from "./domain/seat-pool-busy.js";
 import { readProcessTable } from "./domain/process-table.js";
 import {
   readForkSeatPoolBusyCandidates, readForkSeatPoolDispatchWindow, readForkSeatPoolState, runForkSeatPoolCommand, unionPoolDispatchWindows, ForkSeatPoolExecutor, ForkSeatPoolSlots, forkSeatPoolQueueEffects, forkSeatPoolUsageLimitPools,
@@ -3069,6 +3069,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     };
     const processTmuxPane = async (pid: number): Promise<string | null> =>
       process.platform === "linux" ? readProcTmuxPane(pid, procEnvironmentIo) : null;
+    // T-035969: the TMUX_PANE and the OPENRIG_SESSION_NAME in one read (a seat's work in a systemd unit has only the latter)
+    const processSeatEnvironment = async (pid: number) =>
+      process.platform === "linux" ? readProcSeatEnvironment(pid, procEnvironmentIo) : null;
     // For a spec with dispatch_to_parked.busy_processes: the seats that could take a row now (free or parked), and why
     // each is busy with heavy local work, or null. Undefined for any other spec (nothing read).
     const readBusyPoolSessions = async (
@@ -3079,6 +3082,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
         panes: () => tmuxAdapter.listAllPanePids(),
         paneOf: (sessionName) => ({ paneId: poolPaneId(sessionName), tmuxSession: physicalSessionName(db, sessionName) }),
         processPane: processTmuxPane,
+        processSeat: processSeatEnvironment,
         processes: readProcessTable,
       });
     };

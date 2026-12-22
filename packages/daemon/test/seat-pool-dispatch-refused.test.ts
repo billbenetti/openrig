@@ -470,16 +470,69 @@ describe("seat pool: a parked seat that gives a dispatched row back untaken is n
     expect(to(h, p)[1]).toMatchObject({ mode: "free" });
   });
 
-  it("a row the seat hands on to another seat (not the model) is routing, no refusal: the seat keeps receiving", async () => {
-    h.register({ ...BASE, max: 1, dispatch_to_parked: { max_open_rows: 2 } });
+  it("a row the parked seat hands on untaken to anyone but the model is no refusal of the row, but holds the seat back for the cooldown (T-035969)", async () => {
+    h.register({ ...BASE, max: 1, dispatch_to_parked: { max_open_rows: 2, refused_cooldown_s: 300 } });
     const p = h.poolSeat("dev.impl-s1", "idle");
     await twoParks(h, p);
     const b = await h.row(MODEL);
     await h.tickAt(61);
     await h.queue.handoff({ qitemId: b, fromSession: p.session, toSession: LEAD, nudge: false });
+    // the seat that gave it away untaken while parked gets no new row within refused_cooldown_s (givenAwayAt)
+    const fresh = await h.row(MODEL);
+    await h.tickAt(122);
+    expect(to(h, p).map((n) => n["qitemId"])).toEqual([b]);
+    expect(h.get(fresh)).toMatchObject({ destinationSession: MODEL, state: "pending" });
+    // past the cooldown it receives again
+    await h.tickAt(400);
+    expect(to(h, p).map((n) => n["qitemId"])).toEqual([b, fresh]);
+  });
+
+  it("T-035969, the loop: the parked seat hands its rows to the lead who opened them, the lead sends them back to the model; the pool does not resend to that seat within the cooldown", async () => {
+    h.register({ ...BASE, max: 1, dispatch_to_parked: { max_open_rows: 2, refused_cooldown_s: 300 } });
+    const p = h.poolSeat("dev.impl-s1", "idle");
+    await twoParks(h, p);
+    const b = await h.row(MODEL);
+    await h.tickAt(61);
+    expect(to(h, p).map((n) => n["qitemId"])).toEqual([b]);
+    // the seat gives it back to the lead (who opened it), untaken; the lead hands it back to the model
+    const toLead = (await h.queue.handoff({ qitemId: b, fromSession: p.session, toSession: LEAD, nudge: false })).created.qitemId;
+    const again = (await h.queue.handoff({ qitemId: toLead, fromSession: LEAD, toSession: MODEL, nudge: false })).created.qitemId;
+    // the row is not refused by the seat (no refusedBy): handing it to the lead is routing, as before
+    expect(h.state().pending.find((r) => r.qitemId === again)?.refusedBy ?? []).toEqual([]);
+    for (const t of [122, 183, 244]) await h.tickAt(t);
+    expect(to(h, p).map((n) => n["qitemId"])).toEqual([b]);
+    expect(h.get(again)).toMatchObject({ destinationSession: MODEL, state: "pending" });
+    // once the cooldown passes the row may go to the seat again (it never refused it)
+    await h.tickAt(400);
+    expect(to(h, p).map((n) => n["qitemId"])).toEqual([b, again]);
+  });
+
+  it("T-035969 control: a parked seat that took the row (in progress) and then handed it to the lead is not held back", async () => {
+    h.register({ ...BASE, max: 1, dispatch_to_parked: { max_open_rows: 2, refused_cooldown_s: 300 } });
+    const p = h.poolSeat("dev.impl-s1", "idle");
+    await twoParks(h, p);
+    const b = await h.row(MODEL);
+    await h.tickAt(61);
+    h.queue.claim({ qitemId: b, destinationSession: p.session });
+    await h.queue.handoff({ qitemId: b, fromSession: p.session, toSession: LEAD, nudge: false });
     const fresh = await h.row(MODEL);
     await h.tickAt(122);
     expect(to(h, p).map((n) => n["qitemId"])).toEqual([b, fresh]);
+  });
+
+  it("T-035969: a parked seat that hands the row on untaken to another seat is held back too (to any destination)", async () => {
+    h.register({ ...BASE, max: 2, dispatch_to_parked: { max_open_rows: 2, refused_cooldown_s: 300 } });
+    const p = h.poolSeat("dev.impl-s1", "idle");
+    const other = h.poolSeat("dev.impl-s2", "working");
+    await twoParks(h, p);
+    const b = await h.row(MODEL);
+    await h.tickAt(61);
+    expect(to(h, p).map((n) => n["qitemId"])).toEqual([b]);
+    await h.queue.handoff({ qitemId: b, fromSession: p.session, toSession: other.session, nudge: false });
+    const fresh = await h.row(MODEL);
+    await h.tickAt(122);
+    expect(to(h, p).map((n) => n["qitemId"])).toEqual([b]);
+    expect(h.get(fresh).destinationSession).toBe(MODEL);
   });
 
   it("a seat that sends the row back to the model by a reroute (not a handoff) refused it too", async () => {
