@@ -23,6 +23,7 @@ import {
   forkSeatPoolPriorityRank,
   seatPoolMayTakeRetained,
   seatPoolRetained,
+  forkSeatPoolOwnedRows,
   parseSeatPoolSpec,
   seatPoolLeftStopped,
   SEAT_POOL_DRAIN_ENDED,
@@ -896,6 +897,10 @@ export interface ForkSeatPoolDispatchWindowReads {
  * The cadence is the job's as the scheduler reads it (`scanIntervalSeconds`, or else `intervalSeconds`), and the demand
  * command's answer counts as the policy counts it (two `intervalSeconds`).
  *
+ * The same pool also leaves out the rows it owns whatever its capacity (forkSeatPoolOwnedRows, #5158, T-035450): with a
+ * serving seat, a tagged row to the model stays the pool's past the window for SEAT_POOL_OWNED_EVALUATIONS evaluations
+ * (or one cooldown) more.
+ *
  * `sessionName` is the model seat when the queue reaches the model's node by it now (an adopted physical session too), or,
  * when no node holds it now, when it is the pool's target and no other seat's session holds or held that spelling, as the
  * upstream's reader reads its model seat (#4590). A name another node holds now is not the model seat.
@@ -929,6 +934,11 @@ export function readForkSeatPoolDispatchWindow(deps: ForkSeatPoolDispatchWindowR
     const state = deps.readState({ jobId: job.jobId, targetSession, spec }, deps.usageLimited(), busy);
     if (state.model?.nodeId !== modelNodeId) continue;
     for (const qitemId of forkSeatPoolDispatchWindow(spec, state, cadence, nowMs, 2 * job.intervalSeconds * 1000)) {
+      if (asked.has(qitemId)) inWindow.add(qitemId);
+    }
+    // #5158 (T-035450): a pool with a serving seat owns its tagged rows to the model whatever its capacity, past the window
+    // until the hold ends (forkSeatPoolOwnedRows).
+    for (const qitemId of forkSeatPoolOwnedRows(spec, state, cadence, nowMs)) {
       if (asked.has(qitemId)) inWindow.add(qitemId);
     }
   }

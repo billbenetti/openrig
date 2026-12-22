@@ -1534,6 +1534,52 @@ export function forkSeatPoolDispatchWindow(
   return window;
 }
 
+/** How many of the job's evaluations past a row's window the pool may keep the row with no capacity to move it (at least
+ *  one `cooldown_s`, so a pool in cooldown can still add before the row goes back). As upstream (mvschwarz/openrig#5187). */
+export const SEAT_POOL_OWNED_EVALUATIONS = 5;
+
+/**
+ * mvschwarz/openrig#5158 (#5187), ported to the fork's pool (T-035450): the pending rows to the model the pool owns
+ * whatever its capacity now, so the model seat, which can't take them, is not reminded of them. The dispatch window
+ * (forkSeatPoolDispatchWindow) leaves a row out only when the plan can prove a seat for it before the window ends; a pool
+ * at `max`, in cooldown or with more rows than seats coming put the row back in the reminder seconds after it arrived.
+ *
+ * The pool owns a row when all of these hold:
+ * - the pool can dispatch at all: not under `drain`, its model found and its rig not being restored;
+ * - it has a seat that serves: live (seatPoolLive, so not stopped), not out of provider usage, and one the pool would not
+ *   retain above `max` once free (seatPoolRetained, T-035776, asked as if every such seat were free now): a seat over
+ *   `max` that is still working leaves by the drain when it ends, so it takes no routine row either;
+ * - the row is pending to the model and the pool's by its tag (with `dispatch_tag`, only a row carrying it), and its wait
+ *   can be read.
+ * Past its window (`dispatch_after_s` plus `evaluationSeconds`, the job's next scheduled evaluation) the row stays the
+ * pool's for `SEAT_POOL_OWNED_EVALUATIONS` more evaluations, or one `cooldown_s` if that is longer, whatever the seats
+ * do, and is the model's again after that. Unlike upstream, a seat free for a whole evaluation gives nothing back early:
+ * the fork's pool has no dispatch guard to veto a move, and a free seat it leaves without the row is its own choice for a
+ * while (a seat that refused the row while the pool grows, a run still being applied, a long gate handed back), which
+ * the reminder would only interrupt; the hold bounds every such wait. Pure.
+ */
+export function forkSeatPoolOwnedRows(spec: SeatPoolSpec, state: SeatPoolState, evaluationSeconds: number, nowMs: number): Set<string> {
+  const owned = new Set<string>();
+  if (spec.drain || !state.model || state.restoring) return owned;
+  const modelSession = state.model.sessionName;
+  const live = state.slots.filter(seatPoolLive);
+  const inUsage = (slot: SeatPoolSlotView) => slot.cause !== "usage_limit";
+  // every seat, as the planner passes them: the ones starting take room under `max` too
+  const overMax = seatPoolRetained(spec, state.slots, nowMs,(slot) => (inUsage(slot) ? "free" : null));
+  if (!live.some((slot) => inUsage(slot) && !overMax.has(slot.slotId))) return owned;
+  const holdMs = Math.max(SEAT_POOL_OWNED_EVALUATIONS * evaluationSeconds, spec.cooldownSeconds) * 1000;
+  for (const row of state.pending) {
+    if (row.destination !== modelSession) continue;
+    if (spec.dispatchTag !== null && !row.tags.includes(spec.dispatchTag)) continue;
+    const waitingSinceMs = Date.parse(row.waitingSince);
+    if (!Number.isFinite(waitingSinceMs)) continue;
+    const windowEndMs = waitingSinceMs + (spec.dispatchAfterSeconds + evaluationSeconds) * 1000;
+    if (nowMs >= windowEndMs + holdMs) continue;
+    owned.add(row.qitemId);
+  }
+  return owned;
+}
+
 /** A plan with nothing to do for one of these says so in the job's history (`seat_pool_held`); any other is quiet.
  *  `max_reached`: the pool wants more seats than `max` leaves room for (an adopted seat, stopped or not, and a seat
  *  draining both take room), so a pool that doesn't grow says why. */
