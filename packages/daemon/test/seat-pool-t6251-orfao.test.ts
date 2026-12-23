@@ -219,7 +219,7 @@ describe("T-006251 S1: the environment read off the event loop, failure apart fr
     expect(await readProcTmuxPane(9, io(async () => { throw err("EACCES"); }, async () => { throw err("ENOENT"); }))).toBeNull();
     await expect(readProcTmuxPane(9, io(async () => { throw err("EMFILE"); }))).rejects.toThrow(/EMFILE/);
     const paths: string[] = [];
-    await readProcTmuxPane(42, { readFile: async (path) => { paths.push(path); return ""; }, ownerUid: async () => 0, uid: 0 }, "/fake/proc");
+    await readProcTmuxPane(42, { readFile: async (path) => { paths.push(path); return "A=1\0"; }, ownerUid: async () => 0, uid: 0 }, "/fake/proc");
     expect(paths).toEqual(["/fake/proc/42/environ"]);
   });
 
