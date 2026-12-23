@@ -4,6 +4,7 @@
 
 import { describe, it, expect } from "vitest";
 import {
+  readProcSeatEnvironment,
   readSeatPoolBusySessions,
   seatPoolBusyFromProcess,
   type BusyProcessRow,
@@ -132,5 +133,19 @@ describe("T-037303: a process's environment is read once", () => {
     state.asked.length = 0;
     await step();
     expect(state.asked).toEqual([1002]);
+  });
+
+  it("an environment that reads empty (a process in the middle of an exec) holds every seat and is asked again; one with other variables only is kept", async () => {
+    const environ: Record<string, string> = { "/proc/1000/environ": "", "/proc/1001/environ": "PATH=/bin\0" };
+    const io = { readFile: async (path: string) => environ[path]!, ownerUid: async () => 1000, uid: 1000 };
+    const { state, step } = host((pid) => readProcSeatEnvironment(pid, io));
+    state.rows = [flock(1000), flock(1001)];
+    const unread = "environment of pid 1000 not read: the environment read empty";
+    expect(await step()).toEqual({ a: unread, b: unread });
+    expect(seatPoolBusyFromProcess(unread)).toBe(false);
+    environ["/proc/1000/environ"] = "PATH=/bin\0TMUX_PANE=%2\0";
+    expect(await step()).toEqual({ a: null, b: "suite-flock (pid 1000, TMUX_PANE %2)" });
+    await step();
+    expect([...state.asked].sort()).toEqual([1000, 1000, 1001]);
   });
 });
