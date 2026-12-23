@@ -208,10 +208,14 @@ export async function readProcTmuxPane(pid: number, io: ProcEnvironmentIo, root 
 /**
  * T-035969: the TMUX_PANE and the OPENRIG_SESSION_NAME a process inherited, from one read of `<root>/<pid>/environ`,
  * with readProcTmuxPane's rules: null when the process is gone or another user's; any other failure rejects.
+ * An environment that reads empty rejects too: Linux answers so, with no error, for a process in the middle of an exec.
+ * It does not say the process is no seat's, so it holds the seats it could belong to and is asked again.
  */
 export async function readProcSeatEnvironment(pid: number, io: ProcEnvironmentIo, root = "/proc"): Promise<SeatPoolProcessSeat | null> {
   try {
-    const entries = (await io.readFile(`${root}/${pid}/environ`)).split("\0");
+    const environ = await io.readFile(`${root}/${pid}/environ`);
+    if (environ === "") throw new Error("the environment read empty");
+    const entries = environ.split("\0");
     const value = (name: string) => {
       const found = entries.find((entry) => entry.startsWith(`${name}=`));
       return found ? found.slice(name.length + 1) : null;
@@ -245,8 +249,8 @@ const pendingReads = new WeakMap<object, { count: number; waiters: Array<() => v
  *  process runs the same command, so no step reads it again. Reading them all on every step, 2 at a time under one
  *  deadline, never ended with a few hundred queued suite-flock and a slow event loop, and one left unread holds every
  *  seat. A pid is that process only with the same start and command line (a pid used again, an exec with another
- *  environment); a row with no start is read every time. Only a read that answered is kept: a failure, or a process gone,
- *  is asked again. */
+ *  environment); a row with no start is read every time. Only a read that answered is kept: a failure (an
+ *  environment that read empty is one), or a process gone, is asked again. */
 const knownSeats = new WeakMap<object, Map<number, { startedAt: string; command: string; seat: SeatPoolProcessSeat }>>();
 
 /**
