@@ -17,6 +17,7 @@ import { redactTranscriptContent } from "./transcript-redaction.js";
 import { signalEligibleForAutomation } from "./provider/provider-policy.js";
 import type { UsageLimitPool } from "./provider/provider-signals.js";
 import type { ProviderSignal } from "./provider/provider-types.js";
+import type { SeatReminder } from "./policies/seat-pool.js";
 import {
   FORK_SEAT_POOL_POLICY_NAME,
   forkSeatPoolDispatchWindow,
@@ -861,7 +862,7 @@ export function readForkSeatPoolState(deps: ForkSeatPoolStateReaderDeps, job: { 
 }
 
 /** A seat's rows inside a pool's dispatch window, as the parked-owner reminder asks for them (inPoolDispatchWindow). */
-export type PoolDispatchWindowReader = (sessionName: string, qitemIds: string[]) => ReadonlySet<string>;
+export type PoolDispatchWindowReader = (sessionName: string, qitemIds: string[], lastReminder: () => SeatReminder | null) => ReadonlySet<string>;
 
 /** What reading a seat's dispatch window in the fork's pools takes (readForkSeatPoolDispatchWindow, T-031314). */
 export interface ForkSeatPoolDispatchWindowReads {
@@ -899,13 +900,15 @@ export interface ForkSeatPoolDispatchWindowReads {
  *
  * The same pool also leaves out the rows it owns whatever its capacity (forkSeatPoolOwnedRows, #5158, T-035450): with a
  * serving seat, a tagged row to the model stays the pool's past the window for SEAT_POOL_OWNED_EVALUATIONS evaluations
- * (or one cooldown) more.
+ * (or one cooldown) more, but not again once the last reminder to that seat's occupant (`lastReminder`) named it.
  *
  * `sessionName` is the model seat when the queue reaches the model's node by it now (an adopted physical session too), or,
  * when no node holds it now, when it is the pool's target and no other seat's session holds or held that spelling, as the
  * upstream's reader reads its model seat (#4590). A name another node holds now is not the model seat.
  */
-export function readForkSeatPoolDispatchWindow(deps: ForkSeatPoolDispatchWindowReads, sessionName: string, qitemIds: readonly string[]): Set<string> {
+export function readForkSeatPoolDispatchWindow(
+  deps: ForkSeatPoolDispatchWindowReads, sessionName: string, qitemIds: readonly string[], lastReminder: () => SeatReminder | null = () => null,
+): Set<string> {
   const inWindow = new Set<string>();
   const asked = new Set(qitemIds);
   if (asked.size === 0) return inWindow;
@@ -937,8 +940,8 @@ export function readForkSeatPoolDispatchWindow(deps: ForkSeatPoolDispatchWindowR
       if (asked.has(qitemId)) inWindow.add(qitemId);
     }
     // #5158 (T-035450): a pool with a serving seat owns its tagged rows to the model whatever its capacity, past the window
-    // until the hold ends (forkSeatPoolOwnedRows).
-    for (const qitemId of forkSeatPoolOwnedRows(spec, state, cadence, nowMs)) {
+    // until the hold ends (forkSeatPoolOwnedRows). A row the last reminder named isn't owned again.
+    for (const qitemId of forkSeatPoolOwnedRows(spec, state, cadence, nowMs, lastReminder())) {
       if (asked.has(qitemId)) inWindow.add(qitemId);
     }
   }
@@ -960,12 +963,12 @@ function isForkModelSeatName(db: Database.Database, modelNodeId: string, targetS
  * every row it would have read stays in the reminder, and the others still answer; an absent reader is skipped.
  */
 export function unionPoolDispatchWindows(readers: ReadonlyArray<PoolDispatchWindowReader | undefined>): PoolDispatchWindowReader {
-  return (sessionName, qitemIds) => {
+  return (sessionName, qitemIds, lastReminder) => {
     const inWindow = new Set<string>();
     for (const reader of readers) {
       if (!reader) continue;
       try {
-        for (const qitemId of reader(sessionName, qitemIds)) inWindow.add(qitemId);
+        for (const qitemId of reader(sessionName, qitemIds, lastReminder)) inWindow.add(qitemId);
       } catch { /* a window that can't be read leaves its rows in the reminder */ }
     }
     return inWindow;
