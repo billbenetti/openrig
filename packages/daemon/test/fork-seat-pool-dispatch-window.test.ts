@@ -525,6 +525,32 @@ describe("fork seat pool: the parked-owner reminder and the pool's dispatch wind
     expect(await w.remind()).toEqual(LEFT_OUT());
   });
 
+  it("#5187: a tagged row named beside another one is escalated with it; once the pool has moved it and it is back, it is the pool's.", async () => {
+    const w = world({ max: 1, cooldown_s: 3600 });
+    const s1 = w.poolSeat("dev.impl-s1", "working");
+    w.limited = new Set([s1.session]);
+    const untagged = await w.row(MODEL, []);
+    const q = await w.row(MODEL);
+    w.nowMs = T0 + 10_000;
+    const first = await w.remind();
+    expect(first.action).toBe("send");
+    expect([...first.named!].sort()).toEqual([untagged, q].sort());
+    w.sent();
+
+    w.limited = new Set();
+    for (let minutes = 2; minutes <= 20; minutes += 2) {
+      w.nowMs = T0 + minutes * 60_000;
+      expect((await w.remind()).action, `${minutes} min`).toBe("skip");
+    }
+    expect(w.told).toEqual([[untagged, q].sort()]);
+
+    // its wait starts again when it comes back, after the reminder that named it
+    w.queue.routeToFallback(q, s1.session, "test: moved", { expectState: "pending" });
+    w.queue.routeToFallback(q, MODEL, "test: moved back", { expectState: "pending" });
+    w.nowMs += 30_000;
+    expect(w.forkWindow(MODEL, [untagged, q], () => ({ at: T0 + 10_000, obligations: [untagged, q] }))).toEqual([q]);
+  });
+
   it("#5158: only a live seat within max that is running and in usage makes the pool the owner.", async () => {
     // the seat above max doesn't count, the one within it does: with the lower slot out of usage, the working one above
     // max makes the pool own nothing
