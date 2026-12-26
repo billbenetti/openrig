@@ -2211,15 +2211,16 @@ function scanSelfReports(dir: string, read: ClaudeSelfReportRead): SelfReportSca
   const kept = shared ? selfReportScans.get(dir) : undefined;
   if (kept && now >= kept.at && now - kept.at < SELF_REPORT_SCAN_TTL_MS) return kept.records;
   const records: SelfReportScan = [];
+  let whole = true;
   for (const file of read.listFiles(dir)) {
     if (!file.endsWith(".json")) continue;
     try {
       records.push({ file, record: JSON.parse(read.readFile(nodePath.join(dir, file))) as SelfReportScan[number]["record"] });
     } catch {
-      continue; // one malformed file never breaks the rung
+      whole = false; // one malformed file never breaks the rung, but a scan that missed one is never kept
     }
   }
-  if (shared) selfReportScans.set(dir, { at: now, records });
+  if (shared && whole) selfReportScans.set(dir, { at: now, records });
   return records;
 }
 

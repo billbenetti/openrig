@@ -41,6 +41,20 @@ describe("daemon read caches", () => {
     expect(read()).toBe("idle-at-prompt");
   });
 
+  it("does not keep a scan that caught a session file half-written", () => {
+    const sessionsDir = tmp();
+    const file = path.join(sessionsDir, "1.json");
+    const record = JSON.stringify({ name: "a@r", status: "busy", statusUpdatedAt: 1 });
+    const read = () => readClaudeSelfReportEvidence({ sessionsDir, sessionName: "a@r", seatNodeId: "n" })?.activity;
+    let now = 1_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    fs.writeFileSync(file, record.slice(0, 20));
+    expect(read()).toBeUndefined();
+    fs.writeFileSync(file, record);
+    now += 350;
+    expect(read()).toBe("working");
+  });
+
   it("does not remember that the account-home column is missing", () => {
     const db = createDb();
     db.exec("CREATE TABLE nodes (id TEXT, runtime TEXT)");
