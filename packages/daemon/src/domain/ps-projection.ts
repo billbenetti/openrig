@@ -22,6 +22,7 @@ import type { SeatStructuralActivityService } from "./seat-structural-activity-s
 import { AgentActivityStore } from "./agent-activity-store.js";
 import type { AgentActivity } from "./types.js";
 import { readOffLoop } from "./read-off-loop.js";
+import { eventsRewriteCount } from "./event-rewrites.js";
 import { runSyncSiteWhenSlow } from "./sync-site-wrap.js";
 
 export interface PsEntry {
@@ -218,6 +219,8 @@ export class PsProjectionService {
     const read = await readOffLoop(this.db, "psBase", {
       filter, now: now ?? null, periodicSnapshotActive: this.periodicSnapshotActive,
       hookFreshnessMs: hooks ? hooks.freshnessMs : null,
+      // Erasure rewrites events on the main thread; the worker drops its remembered windows when this count moves.
+      eventRewrites: eventsRewriteCount(),
     }, () => readPsBaseAt(this.db, filter, { now: now ?? null, periodicSnapshotActive: this.periodicSnapshotActive, hooks }),
     { site: "ps.entries.read", record: "whenSlow" });
     return this.assemble(read.rigs, read.now, opts);

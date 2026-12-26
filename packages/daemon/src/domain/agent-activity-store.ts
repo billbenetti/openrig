@@ -779,7 +779,8 @@ export class AgentActivityStore {
    *  one bounded read of the seq index; the window read it saves reads and orders up to SOURCE_ORDER_WINDOW payloads. */
   private windowRows<T>(read: string, nodeId: string, sessionName: string | null, load: () => T[]): T[] {
     // Inside an open transaction a read can see rows a rollback takes back, and a later insert can reuse their seqs.
-    if (this.db.inTransaction) return load();
+    // A read-only connection has no rows of its own that a rollback could take back, so its snapshot is safe to remember.
+    if (this.db.inTransaction && !this.db.readonly) return load();
     let k: { n: number; lo: number | null; hi: number | null };
     // A key that can't be read proves nothing about a remembered window: read the window itself, and keep nothing.
     try { k = this.db.prepare(WINDOW_KEY_SQL).get(nodeId) as typeof k; } catch { return load(); }

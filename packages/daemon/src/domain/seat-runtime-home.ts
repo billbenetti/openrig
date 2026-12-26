@@ -25,11 +25,20 @@ export interface SeatRuntimeHome {
   ignored?: { source: "member" | "rig"; value: string };
 }
 
+/** Connections already seen to have the column. The activity sampler asks this once per seat per tick, and reading the
+ *  table's definition each time was a large share of the event loop. A migration only adds it, so only "yes" is kept. */
+const accountHomeColumnSeen = new WeakSet<Database.Database>();
+function hasAccountHomeColumn(db: Database.Database): boolean {
+  if (accountHomeColumnSeen.has(db)) return true;
+  const columns = db.prepare("PRAGMA table_info(nodes)").all() as Array<{ name: string }>;
+  const has = columns.some((column) => column.name === "account_home");
+  if (has) accountHomeColumnSeen.add(db);
+  return has;
+}
+
 /** An explicit native account-home switch, scoped to the node's current runtime. */
 export function seatAccountHome(db: Database.Database, nodeId: string | null | undefined, runtime: string): string | undefined {
-  if (!nodeId) return undefined;
-  const columns = db.prepare("PRAGMA table_info(nodes)").all() as Array<{ name: string }>;
-  if (!columns.some(column => column.name === "account_home")) return undefined;
+  if (!nodeId || !hasAccountHomeColumn(db)) return undefined;
   const row = db.prepare("SELECT runtime, account_home FROM nodes WHERE id = ?").get(nodeId) as AccountHomeRow | undefined;
   return accountHomeOf(row, runtime);
 }
@@ -77,8 +86,7 @@ export function seatRuntimeHome(db: Database.Database, nodeId: string | null | u
  *  account home throws then). For one read that lists many seats; the rows are as fresh as that read. */
 export function seatRuntimeHomeReader(db: Database.Database, nodeIds: readonly string[]): (nodeId: string, runtime: HomeRuntime) => SeatRuntimeHome {
   const ids = JSON.stringify([...new Set(nodeIds)]);
-  const columns = db.prepare("PRAGMA table_info(nodes)").all() as Array<{ name: string }>;
-  const accounts = columns.some(column => column.name === "account_home")
+  const accounts = hasAccountHomeColumn(db)
     ? new Map((db.prepare("SELECT id, runtime, account_home FROM nodes WHERE id IN (SELECT value FROM json_each(?))")
       .all(ids) as Array<AccountHomeRow & { id: string }>).map(row => [row.id, row]))
     : null;

@@ -2200,6 +2200,29 @@ export function verifiedSelfReportPid(verdict: SeatIdentityVerdict | null | unde
   return verdict?.verdict === "verified" && verdict.sessionName === sessionName ? verdict.evidence.observedPid ?? undefined : undefined;
 }
 
+/** The sessions folder read once for every seat of one activity sweep: a seat without a verified PID is matched by name,
+ *  which reads every `<pid>.json` there, once per seat per second. Kept for less than the sweep's shortest interval. */
+const SELF_REPORT_SCAN_TTL_MS = 500;
+type SelfReportScan = Array<{ file: string; record: { name?: unknown; status?: unknown; statusUpdatedAt?: unknown } | null }>;
+const selfReportScans = new Map<string, { at: number; records: SelfReportScan }>();
+function scanSelfReports(dir: string, read: ClaudeSelfReportRead): SelfReportScan {
+  const shared = read === defaultSelfReportRead;
+  const now = Date.now();
+  const kept = shared ? selfReportScans.get(dir) : undefined;
+  if (kept && now >= kept.at && now - kept.at < SELF_REPORT_SCAN_TTL_MS) return kept.records;
+  const records: SelfReportScan = [];
+  for (const file of read.listFiles(dir)) {
+    if (!file.endsWith(".json")) continue;
+    try {
+      records.push({ file, record: JSON.parse(read.readFile(nodePath.join(dir, file))) as SelfReportScan[number]["record"] });
+    } catch {
+      continue; // one malformed file never breaks the rung
+    }
+  }
+  if (shared) selfReportScans.set(dir, { at: now, records });
+  return records;
+}
+
 /** Read the freshest self-report for `sessionName` as ladder evidence, or null.
  *  Mapping: busy→working; idle→idle-at-prompt; shell→idle-at-prompt (turn over, a
  *  background shell lives — the omnigent-proven mapping) plus backgroundWork, kept so the
@@ -2227,15 +2250,8 @@ export function readClaudeSelfReportEvidence(input: {
         }
       } catch { /* no file for this process: the name match below, as before */ }
     }
-    for (const file of best ? [] : read.listFiles(input.sessionsDir)) {
-      if (!file.endsWith(".json")) continue;
-      let record: { name?: unknown; status?: unknown; statusUpdatedAt?: unknown };
-      try {
-        record = JSON.parse(read.readFile(nodePath.join(input.sessionsDir, file))) as typeof record;
-      } catch {
-        continue; // one malformed file never breaks the rung
-      }
-      if (record.name !== input.sessionName) continue;
+    for (const { file, record } of best ? [] : scanSelfReports(input.sessionsDir, read)) {
+      if (record?.name !== input.sessionName) continue;
       if (typeof record.status !== "string" || typeof record.statusUpdatedAt !== "number") continue;
       if (!best || record.statusUpdatedAt > best.statusUpdatedAt) {
         best = { status: record.status, statusUpdatedAt: record.statusUpdatedAt, file };
