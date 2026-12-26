@@ -75,4 +75,35 @@ describe("daemon read caches", () => {
     expect(ps(1)).toContain("Erased");
     db.close();
   });
+
+  it("shows in the next ps, on the same kept store, a hook event and an account home written since the last one", () => {
+    const file = path.join(tmp(), "d.sqlite");
+    const db = createDb(file);
+    migrate(db, migrationsForFullTestDb);
+    const sessions = new SessionRegistry(db);
+    const rigs = new RigRepository(db);
+    const node = rigs.addNode(rigs.createRig("r").id, "dev.qa", { runtime: "claude-code" });
+    const sessionName = "dev-qa@r";
+    sessions.updateStatus(sessions.registerSession(node.id, sessionName).id, "running");
+    sessions.updateBinding(node.id, { tmuxSession: sessionName, attachmentType: "tmux" });
+    const generation = sessions.currentOccupantTenure(node.id)!.generationUuid;
+    const writer = new AgentActivityStore({ db, eventBus: new EventBus(db) });
+    const start = Date.now() - 10_000;
+    const hook = (hookEvent: string, atMs: number) => writer.recordHookEvent({
+      runtime: "claude-code", sessionName, hookEvent, generation, occurredAt: new Date(start + atMs).toISOString(),
+    });
+    const ps = () => JSON.stringify(runReadJob(file, "psBase", {
+      filter: undefined, now: null, periodicSnapshotActive: false, hookFreshnessMs: 600_000, eventRewrites: 0,
+    }));
+    hook("UserPromptSubmit", 0);
+    expect(ps()).toContain('"rawEvent":"UserPromptSubmit"');
+    hook("Stop", 1_000);
+    const next = ps();
+    expect(next).toContain('"rawEvent":"Stop"');
+    expect(next).not.toContain('"rawEvent":"UserPromptSubmit"');
+    expect(seatAccountHome(db, node.id, "claude-code")).toBeUndefined();
+    db.prepare("UPDATE nodes SET account_home = '/homes/b' WHERE id = ?").run(node.id);
+    expect(seatAccountHome(db, node.id, "claude-code")).toBe("/homes/b");
+    db.close();
+  });
 });
