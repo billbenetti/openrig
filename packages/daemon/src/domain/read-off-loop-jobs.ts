@@ -13,7 +13,7 @@ import type { EventBus } from "./event-bus.js";
 
 interface Jobs {
   psBase: {
-    args: { filter: RigArchiveFilter | undefined; now: number | null; periodicSnapshotActive: boolean; hookFreshnessMs: number | null };
+    args: { filter: RigArchiveFilter | undefined; now: number | null; periodicSnapshotActive: boolean; hookFreshnessMs: number | null; eventRewrites: number };
     result: { now: number; rigs: PsBaseRig[] };
   };
   rigSummaries: { args: { filter: RigArchiveFilter }; result: RigSummaryEntry[] };
@@ -31,9 +31,14 @@ const NO_EVENTS = { emit: () => undefined } as unknown as EventBus;
 
 /** The daemon's hook store, wired as startup wires it (the occupant-generation gate and, since the v0.7.18, the
  *  adoption rule from the session registry, #3365), on the worker's connection. */
-function hookStore(db: Database.Database, freshnessMs: number): AgentActivityStore {
+// The store lives as long as the connection: its window memo is what spares re-reading up to 200 hook payloads per seat
+// on every ps. A store built per job always started empty.
+const hookStores = new WeakMap<Database.Database, { store: AgentActivityStore; freshnessMs: number; eventRewrites: number }>();
+function hookStore(db: Database.Database, freshnessMs: number, eventRewrites: number): AgentActivityStore {
+  const kept = hookStores.get(db);
+  if (kept && kept.freshnessMs === freshnessMs && kept.eventRewrites === eventRewrites) return kept.store;
   const sessions = new SessionRegistry(db);
-  return new AgentActivityStore({
+  const store = new AgentActivityStore({
     db,
     eventBus: NO_EVENTS,
     freshnessMs,
@@ -41,11 +46,13 @@ function hookStore(db: Database.Database, freshnessMs: number): AgentActivitySto
     isRegisteredOccupantGeneration: (nodeId, generation) => sessions.isOccupantGenerationRegistered(nodeId, generation),
     isOccupantContinuedByAdoption: (nodeId, generation) => sessions.isOccupantContinuedByAdoption(nodeId, generation),
   });
+  hookStores.set(db, { store, freshnessMs, eventRewrites });
+  return store;
 }
 
 const JOBS: { [J in ReadJobName]: (db: Database.Database, args: ReadJobArgs<J>) => ReadJobResult<J> } = {
-  psBase: (db, { filter, now, periodicSnapshotActive, hookFreshnessMs }) => readPsBaseAt(db, filter, {
-    now, periodicSnapshotActive, hooks: hookFreshnessMs === null ? null : hookStore(db, hookFreshnessMs),
+  psBase: (db, { filter, now, periodicSnapshotActive, hookFreshnessMs, eventRewrites }) => readPsBaseAt(db, filter, {
+    now, periodicSnapshotActive, hooks: hookFreshnessMs === null ? null : hookStore(db, hookFreshnessMs, eventRewrites),
   }),
   rigSummaries: (db, { filter }) => readRigSummaryEntries(db, filter),
   usageSeriesJson: (db, query) => JSON.stringify(queryUsageSeries(db, query)),
