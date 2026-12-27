@@ -243,6 +243,9 @@ export function seatPoolDispatchWindow(
   return window;
 }
 
+/** A reminder typed and sent to a seat's occupant: when (ms), and the rows it named. */
+export interface SeatReminder { at: number; obligations: readonly string[] }
+
 /** The plan for one cycle. Pure: the same spec, state and clock always give the same plan. */
 export function planSeatPool(spec: SeatPoolPlanSpec, state: SeatPoolPlanState, nowMs: number): SeatPoolPlan {
   const { agents } = state;

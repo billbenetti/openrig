@@ -10,7 +10,8 @@
 // #5158 (#5187, T-035450): a pool with a live seat within max owns its tagged rows to the model whatever its capacity
 // (forkSeatPoolOwnedRows), so a full pool, one cooling down and a seat whose busy read is not current no longer put the row
 // back in the reminder; past the row's window the pool holds it for 5 more evaluations (or one cooldown_s), then it
-// reminds again. A free seat gives nothing back early: the fork's pool has no dispatch guard.
+// reminds again. A free seat gives nothing back early: the fork's pool has no dispatch guard. A row the last reminder to the
+// model seat's occupant named isn't owned again in the same wait, so its escalation comes on time.
 //
 // The harness is seat-pool-dispatch-refused's (the production schema, the real queue, sessions, slots, reader, planner,
 // policy and executor; the seats' activity faked), with the parked-owner consumer as seat-pool-dispatch.test.ts composes
@@ -19,6 +20,7 @@
 
 import { describe, it, expect, afterEach, vi } from "vitest";
 import type Database from "better-sqlite3";
+import { ulid } from "ulid";
 import { createDb } from "../src/db/connection.js";
 import { migrate } from "../src/db/migrate.js";
 import { ALL_MIGRATIONS } from "../src/db/all-migrations.js";
@@ -44,6 +46,8 @@ import {
 import { forkSeatPoolDispatchWindow, forkSeatPoolOwnedRows, makeSeatPoolPolicy, parseSeatPoolSpec, SEAT_POOL_OWNED_EVALUATIONS, type SeatPoolSlotView, type SeatPoolSpec, type SeatPoolState } from "../src/domain/policies/fork-seat-pool.js";
 import { makeParkedOwnerConsumerPolicy, makeRigAnchor, PARKED_OWNER_POLICY_NAME } from "../src/domain/policies/parked-owner-consumer.js";
 import type { Policy, PolicyJob } from "../src/domain/policies/types.js";
+import type { SeatReminder } from "../src/domain/policies/seat-pool.js";
+import type { WatchdogHistoryEntry } from "../src/domain/watchdog-history-log.js";
 import type { ArbitratedSeatState } from "../src/domain/activity-taxonomy.js";
 
 const RIG = "r";
@@ -198,7 +202,7 @@ class World {
   }
 
   /** The fork's reader as startup.ts composes it. */
-  forkWindow(sessionName: string, qitemIds: string[]): string[] {
+  forkWindow(sessionName: string, qitemIds: string[], lastReminder?: () => SeatReminder | null): string[] {
     return [...forkExecutor.readForkSeatPoolDispatchWindow({
       db: this.db,
       jobsRepo: this.jobs,
@@ -206,7 +210,7 @@ class World {
       usageLimited: () => this.limited,
       latestBusyRead: () => this.busyRead,
       now: () => this.nowMs,
-    }, sessionName, qitemIds)].sort();
+    }, sessionName, qitemIds, lastReminder)].sort();
   }
 
   /** The upstream's reader as startup.ts composes it (the `seat-pool` jobs only; there are none here). */
@@ -226,11 +230,24 @@ class World {
 
   /** The parked-owner reminder's window as the daemon wires it: since T-031314 the union of the upstream's reader and the
    *  fork's; before it (48cd20734), the upstream's reader alone. */
-  asStartup(): (sessionName: string, qitemIds: string[]) => ReadonlySet<string> {
+  asStartup(): (sessionName: string, qitemIds: string[], lastReminder: () => SeatReminder | null) => ReadonlySet<string> {
     const upstream = (sessionName: string, qitemIds: string[]) => this.upstreamWindow(sessionName, qitemIds);
     const port = forkExecutor as Partial<typeof forkExecutor>;
     if (!port.unionPoolDispatchWindows || !port.readForkSeatPoolDispatchWindow) return upstream;
-    return port.unionPoolDispatchWindows([upstream, (sessionName, qitemIds) => new Set(this.forkWindow(sessionName, qitemIds))]);
+    return port.unionPoolDispatchWindows([upstream,
+      (sessionName, qitemIds, lastReminder) => new Set(this.forkWindow(sessionName, qitemIds, lastReminder))]);
+  }
+
+  /** The last reminder, as the engine records it once typed and sent (`sent`), and the rows each escalation named. */
+  lastSent: WatchdogHistoryEntry | null = null;
+  readonly told: string[][] = [];
+  generation = "gen-1";
+  private notes: Record<string, unknown> | undefined;
+  sent(): void {
+    this.lastSent = {
+      historyId: ulid(this.nowMs), jobId: "job-parked-owner", evaluatedAt: iso(this.nowMs), outcome: "sent", skipReason: null,
+      deliveryTargetSession: MODEL, deliveryStatus: "ok", deliveryMessage: "wake", evaluationNotes: { ...this.notes, deliveryFact: "accepted" },
+    };
   }
 
   /** The parked-owner consumer as the daemon composes it, the seat parked holding its open rows. */
@@ -243,7 +260,10 @@ class World {
         activity: { value: "idle-at-prompt", needsInput: { count: 0, reason: null } },
         obligations: { items: open().map((r) => ({ qitemId: r.qitemId, state: r.state, summary: null })), held: [] },
       }] }),
-      history: { listForJob: () => [], countForJob: () => 0 },
+      history: {
+        listForJob: () => (this.lastSent ? [this.lastSent] : []), countForJob: () => 0,
+        latestAcceptedSendTo: (_job, _seat, generation) => (this.lastSent?.evaluationNotes?.["occupantGeneration"] === generation ? this.lastSent : null),
+      },
       rows: {
         listTransitions: (qitemId) => this.queue.listTransitions(qitemId).map((t) => ({
           ts: t.ts, transitionNote: t.transitionNote ?? null, actorSession: t.actorSession, state: t.state, transitionId: t.transitionId,
@@ -256,7 +276,8 @@ class World {
         listOpenIds: () => open().map((r) => r.qitemId),
         inPoolDispatchWindow: this.asStartup(),
       },
-      occupantGeneration: () => "gen-1",
+      occupantGeneration: () => this.generation,
+      escalateUnclaimed: async ({ qitemIds }) => { this.told.push([...qitemIds].sort()); return [LEAD]; },
       now: () => this.nowMs,
     } as Parameters<typeof makeParkedOwnerConsumerPolicy>[0]);
     const job = {
@@ -265,6 +286,7 @@ class World {
       registeredBySession: "daemon@kernel", registeredAt: iso(T0 - 86_400_000),
     } as PolicyJob;
     const result = await policy.evaluate(job);
+    if (result.action === "send") this.notes = result.notes;
     return {
       action: result.action,
       named: result.action === "send" ? (result.notes as { obligations?: string[] }).obligations : undefined,
@@ -480,6 +502,53 @@ describe("fork seat pool: the parked-owner reminder and the pool's dispatch wind
     w.nowMs = T0 + (WINDOW_S + 5 * INTERVAL_S) * 1000;
     expect(w.forkWindow(MODEL, [q])).toEqual([]);
     expect(await w.remind()).toEqual(NAMED(q));
+  });
+
+  it("#5187: a row the last reminder named stays there when a seat serves again: unclaimed past the bound, it is escalated on time, once; for a new occupant the pool owns it.", async () => {
+    // a cooldown longer than the reminder's 15 min bound; the only seat is out of usage when the row arrives
+    const w = world({ max: 1, cooldown_s: 3600 });
+    const s1 = w.poolSeat("dev.impl-s1", "working");
+    w.limited = new Set([s1.session]);
+    const q = await w.row(MODEL);
+    w.nowMs = T0 + 10_000;
+    expect(await w.remind()).toEqual(NAMED(q));
+    w.sent();
+
+    w.limited = new Set();
+    for (let minutes = 2; minutes <= 20; minutes += 2) {
+      w.nowMs = T0 + minutes * 60_000;
+      expect((await w.remind()).skipped, `${minutes} min`).toMatchObject([{ why: "unchanged-since-last-wake" }]);
+      if (minutes === 14) expect(w.told).toEqual([]);
+    }
+    expect(w.told).toEqual([[q]]);
+    w.generation = "gen-2";
+    expect(await w.remind()).toEqual(LEFT_OUT());
+  });
+
+  it("#5187: a tagged row named beside another one is escalated with it; once the pool has moved it and it is back, it is the pool's.", async () => {
+    const w = world({ max: 1, cooldown_s: 3600 });
+    const s1 = w.poolSeat("dev.impl-s1", "working");
+    w.limited = new Set([s1.session]);
+    const untagged = await w.row(MODEL, []);
+    const q = await w.row(MODEL);
+    w.nowMs = T0 + 10_000;
+    const first = await w.remind();
+    expect(first.action).toBe("send");
+    expect([...first.named!].sort()).toEqual([untagged, q].sort());
+    w.sent();
+
+    w.limited = new Set();
+    for (let minutes = 2; minutes <= 20; minutes += 2) {
+      w.nowMs = T0 + minutes * 60_000;
+      expect((await w.remind()).action, `${minutes} min`).toBe("skip");
+    }
+    expect(w.told).toEqual([[untagged, q].sort()]);
+
+    // its wait starts again when it comes back, after the reminder that named it
+    w.queue.routeToFallback(q, s1.session, "test: moved", { expectState: "pending" });
+    w.queue.routeToFallback(q, MODEL, "test: moved back", { expectState: "pending" });
+    w.nowMs += 30_000;
+    expect(w.forkWindow(MODEL, [untagged, q], () => ({ at: T0 + 10_000, obligations: [untagged, q] }))).toEqual([q]);
   });
 
   it("#5158: only a live seat within max that is running and in usage makes the pool the owner.", async () => {
@@ -700,6 +769,13 @@ describe("forkSeatPoolOwnedRows (pure)", () => {
     expect(owned(ownedSpec({ max: 1 }), st([free(1, 3600), seat(2, { cause: "usage_limit" })], rows))).toEqual([]);
     // an adopted seat is never retained, so it serves
     expect(owned(ownedSpec({ max: 1 }), st([seat(1, { adopted: true }), seat(2, { cause: "usage_limit" })], rows))).toEqual(["q-1"]);
+  });
+
+  it("the rows the last reminder named are the model's for that wait: a row it left out, and one whose wait started after it, are the pool's", () => {
+    const rows = [row("q-named", 200), row("q-left-out", 200), row("q-back", 20)];
+    const reminded = { at: NOW_MS - 100_000, obligations: ["q-named", "q-back"] };
+    expect([...forkSeatPoolOwnedRows(ownedSpec(), st([seat(1)], rows), 60, NOW_MS, reminded)].sort()).toEqual(["q-back", "q-left-out"]);
+    expect(owned(ownedSpec(), st([seat(1)], rows))).toEqual(["q-back", "q-left-out", "q-named"]);
   });
 
   it("a seat starting takes room under max, as in the plan: the live seat it puts over max doesn't serve", () => {

@@ -10,6 +10,7 @@
 
 import { SEAT_POOL_BUSY_ORPHAN_MAX_AGE_S, seatPoolBusyFromProcess, seatPoolBusyProgram, seatPoolBusyWrapper } from "../seat-pool-busy.js";
 import type { Policy, PolicyEvaluation, PolicyJob } from "./types.js";
+import type { SeatReminder } from "./seat-pool.js";
 
 /** The fork's pool runs under its own id: the upstream's pool (policies/seat-pool.ts, #3495) owns `seat-pool`, and the
  *  183 migration moves the fork's jobs registered under the old id to this one (T-018881). */
@@ -1556,9 +1557,13 @@ export const SEAT_POOL_OWNED_EVALUATIONS = 5;
  * do, and is the model's again after that. Unlike upstream, a seat free for a whole evaluation gives nothing back early:
  * the fork's pool has no dispatch guard to veto a move, and a free seat it leaves without the row is its own choice for a
  * while (a seat that refused the row while the pool grows, a run still being applied, a long gate handed back), which
- * the reminder would only interrupt; the hold bounds every such wait. Pure.
+ * the reminder would only interrupt; the hold bounds every such wait. `reminded` is the last reminder the model seat's
+ * occupant got (sent while no seat served, say): a row it named isn't owned again in the same wait, whatever the seats do
+ * next, so the reminder's escalation of it isn't held back (as upstream). Pure.
  */
-export function forkSeatPoolOwnedRows(spec: SeatPoolSpec, state: SeatPoolState, evaluationSeconds: number, nowMs: number): Set<string> {
+export function forkSeatPoolOwnedRows(
+  spec: SeatPoolSpec, state: SeatPoolState, evaluationSeconds: number, nowMs: number, reminded: SeatReminder | null = null,
+): Set<string> {
   const owned = new Set<string>();
   if (spec.drain || !state.model || state.restoring) return owned;
   const modelSession = state.model.sessionName;
@@ -1575,6 +1580,7 @@ export function forkSeatPoolOwnedRows(spec: SeatPoolSpec, state: SeatPoolState, 
     if (!Number.isFinite(waitingSinceMs)) continue;
     const windowEndMs = waitingSinceMs + (spec.dispatchAfterSeconds + evaluationSeconds) * 1000;
     if (nowMs >= windowEndMs + holdMs) continue;
+    if (reminded !== null && waitingSinceMs <= reminded.at && reminded.obligations.includes(row.qitemId)) continue;
     owned.add(row.qitemId);
   }
   return owned;

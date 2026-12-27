@@ -196,7 +196,7 @@ import { resolveWorkflowHumanDestination } from "./domain/workflow-human-destina
 import { makeWorkflowKeepalivePolicy } from "./domain/policies/workflow-keepalive.js";
 import { makeIdleGateQitemPolicy } from "./domain/policies/idle-gate-qitem.js";
 import { makeParkedOwnerConsumerPolicy, makeRigAnchor, PARKED_OWNER_POLICY_NAME, parkedOwnerSpecYaml, rigFromAnchor } from "./domain/policies/parked-owner-consumer.js";
-import { makeSeatPoolPolicy } from "./domain/policies/seat-pool.js";
+import { makeSeatPoolPolicy, type SeatReminder } from "./domain/policies/seat-pool.js";
 // Fork (T-018881): the fork's pool, which the engine runs as `fork-seat-pool`; the import above is the upstream's.
 import {
   makeSeatPoolPolicy as makeForkSeatPoolPolicy, parseSeatPoolSpec, seatPoolOutOfUsage, type SeatPoolSpec,
@@ -3371,14 +3371,14 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
                 ? (sessionName: string, qitemIds: string[]) => readSeatPoolDispatchWindow(
                   { ...seatPoolReads, rigRepo, slots: seatPoolSlots, jobsRepo: watchdogJobsRepoInstance }, sessionName, qitemIds)
                 : undefined,
-              (sessionName: string, qitemIds: string[]) => readForkSeatPoolDispatchWindow({
+              (sessionName: string, qitemIds: string[], lastReminder: () => SeatReminder | null) => readForkSeatPoolDispatchWindow({
                 db,
                 jobsRepo: watchdogJobsRepoInstance,
                 readState: readPoolState,
                 usageLimited: () => seatPoolUsageLimitMemory.limited([], Date.now()),
                 latestBusyRead: (jobId) => forkSeatPoolBusyReads.get(jobId),
                 now: () => Date.now(),
-              }, sessionName, qitemIds),
+              }, sessionName, qitemIds, lastReminder),
             ]),
             listTransitions: (qitemId: string) =>
               queueRepoInstance

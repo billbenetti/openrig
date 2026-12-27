@@ -23,6 +23,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { parse as parseYaml } from "yaml";
 import type { Policy, PolicyJob, PolicyEvaluation } from "./types.js";
 import { BACKGROUND_SHELL_GRACE_MINUTES } from "../queue-pickup.js";
+import type { SeatReminder } from "./seat-pool.js";
 import { deliveryReachedSeat, historyRecordedAt, type WatchdogHistoryEntry } from "../watchdog-history-log.js";
 import { runSyncSiteWhenSlow } from "../sync-site-wrap.js";
 
@@ -94,7 +95,7 @@ export interface ParkedOwnerConsumerDeps {
     /** #4502: the seat's rows an active seat pool whose model the seat is acts on: those inside its dispatch window and,
      *  while the pool has a live seat within `max` (#5158), those it owns by its tag whatever its capacity, for a bounded
      *  time past the window. They are left out of the reminder. Without it, or when it throws, every row counts. */
-    inPoolDispatchWindow?: (sessionName: string, qitemIds: string[]) => ReadonlySet<string>;
+    inPoolDispatchWindow?: (sessionName: string, qitemIds: string[], lastReminder: () => SeatReminder | null) => ReadonlySet<string>;
   };
   /** Optional attempt provenance; the transport still binds the actual recipient. */
   occupantGeneration?: (sessionName: string) => string | null;
@@ -552,10 +553,13 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
               ?? new Set(stillOpen.filter((id) => deps.rows.recoveryOwnsWake?.(id)));
             // #4502: a row the seat's pool is about to move stays the pool's while it is inside the pool's dispatch window, or
             // (#5158) while the pool has a live seat within `max` and owns the row by its tag, for a bounded time past the
-            // window. The skip reads `pool-dispatch-window` in both cases.
+            // window. A row the last reminder to this occupant named isn't owned again in that wait: left out, it would miss
+            // that reminder's escalation. The skip reads `pool-dispatch-window` in both cases.
+            const generation = deps.occupantGeneration?.(seat.sessionName) ?? null;
             let pooled: ReadonlySet<string> = new Set();
             try {
-              if (deps.rows.inPoolDispatchWindow && stillOpen.length > 0) pooled = deps.rows.inPoolDispatchWindow(seat.sessionName, stillOpen);
+              if (deps.rows.inPoolDispatchWindow && stillOpen.length > 0) pooled = deps.rows.inPoolDispatchWindow(seat.sessionName, stillOpen,
+                () => lastReminder(seat.sessionName, generation));
             } catch { /* a window that can't be read leaves every row in the reminder */ }
             const namedIds = stillOpen.filter((id) => !owned.has(id) && !pooled.has(id));
             if (namedIds.length === 0) {
@@ -568,7 +572,6 @@ export function makeParkedOwnerConsumerPolicy(deps: ParkedOwnerConsumerDeps): Po
 
             const idsHash = idsHashOf(namedIds);
             const primaryRow = namedIds[0]!;
-            const generation = deps.occupantGeneration?.(seat.sessionName) ?? null;
             let transitions: RowTransitionView[] = [];
             try { transitions = deps.rows.listTransitions(primaryRow); } catch { /* missing history cannot prove success or refusal */ }
             const matches = (key: string) => key.startsWith(`${seat.sessionName}|${idsHash}#`);
