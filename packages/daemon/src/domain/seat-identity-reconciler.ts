@@ -324,11 +324,6 @@ export class SeatIdentityReconciler {
     try {
       await this.reconcileSweep(generation);
       if (generation === this.generation) this.backgroundWorkSnapshot = this.computeBackgroundWorkUnknown();
-    } catch (err) {
-      // openrig#5163 (T-035507): the interval fires this as `void`, so a rejection (an SQLITE_BUSY from another writer
-      // in the process, as the 0.8.0 heartbeat worker is) would be unhandled and end the daemon. One line per tick;
-      // the finally frees the next tick, which sweeps again.
-      console.warn(`[seat-identity] reconcile sweep failed, the next tick retries: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       this.reconciling = false;
     }
@@ -549,13 +544,13 @@ export class SeatIdentityReconciler {
       try {
         verdict = await this.computeVerdict(seat, liveSessions, observedAt, nativeProofs.get(seat.node_id) ?? null, panes, readRunnerProcesses, contradictedNative.has(seat.node_id), nativeProofs.has(seat.node_id));
       } catch (err) {
-        // openrig#5163 (T-035507): a database error is not a tmux failure. It goes to reconcileAll, which logs it once
-        // and frees the tick, instead of a false tmux_unavailable or a silent pass over every seat under contention.
+        // openrig#5163 (T-035507): a database error is not a tmux failure. It goes up through reconcileAll to
+        // the interval, which logs it once (#5174) and frees the tick, instead of a false tmux_unavailable or a silent pass over every seat under contention.
         if (isSqliteError(err)) throw err;
         if (generation !== this.generation) return;
         if (!this.selectionIsCurrent(seat)) continue;
         // A single seat's tmux failure must not crash the loop; record it as
-        // unavailable observation (non-green for Codex). A write error here goes to reconcileAll too.
+        // unavailable observation (non-green for Codex). A write error here goes up too.
         this.store.upsert(this.tmuxUnavailableVerdict(seat, this.now().toISOString(), !liveSessions.has(seat.session_name)));
         continue;
       }
@@ -563,7 +558,7 @@ export class SeatIdentityReconciler {
       if (!this.selectionIsCurrent(seat)) continue;
       // #3895: an unchanged verdict is not rewritten (a WAL append per seat per tick), but only while the stored
       // observation still orders after every event its readers compare observed_at with; it then counts as accepted.
-      // The fork's T-010230: the write and the revoke are one named slow site. A write error goes to reconcileAll
+      // The fork's T-010230: the write and the revoke are one named slow site. A write error goes up to the interval
       // (openrig#5163): the tick ends there, before refreshBackgroundEvidence reads a verdict it did not write.
       runSyncSiteWhenSlow("seat_identity.persist_verdict", () => {
         if (!this.unchangedAndCurrent(seat, verdict) && !this.store.upsert(verdict)) return;
