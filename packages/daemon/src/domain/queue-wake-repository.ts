@@ -217,10 +217,10 @@ export class QueueWakeRepository {
       return { kind: "blocker", ref: current.blocked_on, phase: "armed", live: !unavailable, deliveryStatus: null, unconsumed: false,
         ...(unavailable ? { blockerLoopUnavailable: true as const } : {}) };
     }
-    return this.statusOf(armed);
+    return this.statusOf(armed, current);
   }
 
-  private statusOf(armed: WakeRow): ParkWakeStatus {
+  private statusOf(armed: WakeRow, current: { state: string; blocked_on: string | null } | undefined): ParkWakeStatus {
     const qitemId = armed.qitem_id;
     const fired = this.db.prepare(
       `SELECT * FROM ${this.localWakes}

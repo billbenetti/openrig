@@ -8928,21 +8928,23 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
             wake = { seconds: job.intervalSeconds, message, dueMs };
           }
           const continuation = this.currentParkContinuation(qitemId);
-          const { created } = this.handoffWithin({
+          const { createdId, events } = this.handoffWithin({
             qitemId, fromSession: opts.actorSession, toSession, transitionNote: row.note, nudge: false,
             ...(source.tags ? { tags: source.tags.filter((tag) => !drop.has(tag)) } : {}),
           });
+          // The handoff's events are its caller's to publish (v0.8.6): with the park's, once this transaction commits.
+          for (const event of events) register(event);
           const parked = this.updateInTransactionalContext({
-            qitemId: created.qitemId, actorSession: opts.actorSession, state: "blocked", blockedOn: row.blockedOn,
+            qitemId: createdId, actorSession: opts.actorSession, state: "blocked", blockedOn: row.blockedOn,
             transitionNote: continuation !== null ? `continuation: ${continuation}` : row.note,
             ...(wake ? { wakeAfterSeconds: wake.seconds, ...(wake.message !== null ? { wakeMessage: wake.message } : {}) } : {}),
           });
           for (const event of parked.persistedEvents) register(event);
           let wakeDueAt: string | null = null;
           if (wake) {
-            const ref = this.wakeRepo.getCurrentParkStatus(created.qitemId)?.ref;
+            const ref = this.wakeRepo.getCurrentParkStatus(createdId)?.ref;
             const timer = ref !== undefined ? jobs.getById(ref) : null;
-            if (!timer) throw new QueueRepositoryError("handoff_parked_failed", `qitem ${created.qitemId} was parked with no timer; nothing was handed on`);
+            if (!timer) throw new QueueRepositoryError("handoff_parked_failed", `qitem ${createdId} was parked with no timer; nothing was handed on`);
             if (wake.dueMs !== undefined) {
               // The epoch is #860's wake-now marker (nextDueAt reads it as due now); otherwise the row's own due.
               const last = wake.dueMs === null ? new Date(0).toISOString() : new Date(wake.dueMs - wake.seconds * 1000).toISOString();
@@ -8951,7 +8953,7 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
             const due = nextDueAt(jobs.getById(timer.jobId)!);
             wakeDueAt = new Date(due ?? Date.now()).toISOString();
           }
-          moved.push({ qitemId, newQitemId: created.qitemId, wakeAfterSeconds: wake?.seconds ?? null, wakeDueAt });
+          moved.push({ qitemId, newQitemId: createdId, wakeAfterSeconds: wake?.seconds ?? null, wakeDueAt });
         }
         current = undefined;
         return { ok: true as const, moved };

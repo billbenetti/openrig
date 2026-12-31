@@ -158,7 +158,7 @@ export function deriveRigLifecycleFromInventory<E extends NodeInventoryEntry>(
  * reads the verdict; it NEVER mutates `sessions.status`.
  */
 export function isEffectivelyRunning(
-  node: Pick<NodeInventoryEntry, "sessionStatus" | "identityVerdict" | "startupStatus" | "latestErrorStage">,
+  node: Pick<NodeInventoryEntry, "sessionStatus" | "identityVerdict" | "startupStatus" | "latestErrorStage" | "lifecycleState">,
 ): boolean {
   // A seat attached from an outside program (rig attach) counts as it did while its record read running: OpenRig can't
   // see its process, and it hasn't been released, so attaching one never makes a team read partial.
@@ -175,7 +175,7 @@ export function isEffectivelyRunning(
 
 /** A recorded-running seat whose tmux server doesn't answer. Its lifecycle reads `not_answering` unless attention
  *  outranks it there (a startup prompt, say), so the verdict's reason is read too. */
-function terminalNotAnswering(node: NodeInventoryEntry): boolean {
+function terminalNotAnswering(node: Pick<NodeInventoryEntry, "sessionStatus" | "identityVerdict" | "lifecycleState">): boolean {
   return node.lifecycleState === "not_answering"
     || (node.sessionStatus === "running" && identityVerdictNotAnswering(node.identityVerdict));
 }
