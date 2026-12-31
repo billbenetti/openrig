@@ -501,7 +501,7 @@ it("an env bearer rotated away (T-007930): connect and disconnect retry once wit
   writeFileSync(join(home, "bearer"), "op-secret\n", { mode: 0o600 });
   vi.stubEnv("OPENRIG_AUTH_BEARER_FILE", join(home, "bearer"));
   vi.stubEnv("OPENRIG_AUTH_BEARER_TOKEN", "rotated-away");
-  await cli({ "/tok": "tok-abc" }).parseAsync(["node", "rig", "network", "connect", "dev-impl@lab", "--hub", "https://hub.example/mcp", "--as", "alex@team", "--token-file", "/tok"]);
+  await cli({ "/tok": "tok-abc" }).parseAsync(["node", "rig", "network", "connect", "dev-impl@lab", "--hub", "https://hub.example/mcp", "--as", OWN, "--token-file", "/tok"]);
   expect(process.exitCode).toBeUndefined();
   expect(String(out.mock.calls.at(-1)?.[0])).toMatch(/^Connected netb-/);
   await cli().parseAsync(["node", "rig", "network", "disconnect", "dev-impl@lab"]);
@@ -513,7 +513,11 @@ it("an env bearer rotated away (T-007930): connect and disconnect retry once wit
 // T-042201 (port 0.8.6): the carry (--binding) is a write of 0.8.6, so it takes the same single retry as the others.
 it("an env bearer rotated away (T-007930): connect --binding retries once with the operator bearer file and reaches the daemon's own answer", async () => {
   vi.stubEnv("OPENRIG_PORT", "19731");
-  app = routesWith("op-secret");
+  // The carry moves the binding's open work too, so the route needs the daemon's queue.
+  const queueRepo = new QueueRepository(db, new EventBus(db), { validateRig: () => true });
+  app = new Hono();
+  app.use("*", async (c, n) => { c.set("queueRepo" as never, queueRepo as never); await n(); });
+  app.route("/", routesWith("op-secret"));
   const out = vi.spyOn(console, "log").mockImplementation(() => {});
   const err = vi.spyOn(console, "error").mockImplementation(() => {});
   writeFileSync(join(home, "bearer"), "op-secret\n", { mode: 0o600 });
