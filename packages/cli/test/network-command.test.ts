@@ -510,6 +510,21 @@ it("an env bearer rotated away (T-007930): connect and disconnect retry once wit
   expect([...out.mock.calls, ...err.mock.calls].flat().join("\n")).not.toMatch(/op-secret|rotated-away/);
 });
 
+// T-042201 (port 0.8.6): the carry (--binding) is a write of 0.8.6, so it takes the same single retry as the others.
+it("an env bearer rotated away (T-007930): connect --binding retries once with the operator bearer file and reaches the daemon's own answer", async () => {
+  vi.stubEnv("OPENRIG_PORT", "19731");
+  app = routesWith("op-secret");
+  const out = vi.spyOn(console, "log").mockImplementation(() => {});
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  writeFileSync(join(home, "bearer"), "op-secret\n", { mode: 0o600 });
+  vi.stubEnv("OPENRIG_AUTH_BEARER_FILE", join(home, "bearer"));
+  vi.stubEnv("OPENRIG_AUTH_BEARER_TOKEN", "rotated-away");
+  await cli().parseAsync(["node", "rig", "network", "connect", SEAT, "--binding", "netb-none"]);
+  expect(posts.map((p) => p.url)).toEqual(["/api/network/bindings", "/api/network/bindings"]);
+  expect(process.exitCode).toBe(1); // no such binding: the daemon's answer, past its bearer gate
+  expect(printed(out, err)).not.toMatch(/bearer token does not match|op-secret|rotated-away/);
+});
+
 it("sends the operator bearer on its writes, so a daemon with one configured takes them", async () => {
   app = routesWith("op-secret");
   const out = vi.spyOn(console, "log").mockImplementation(() => {});

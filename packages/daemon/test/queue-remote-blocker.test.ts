@@ -472,6 +472,27 @@ describe("the daemon's check of host: blockers on the stuck-sweep tick", () => {
     expect(new WatchdogJobsRepository(home.db).getById(timer!.ref)?.state).not.toBe("active");
   });
 
+  // T-042201 (port 0.8.6): a seat pool's reap or forced drain moves the parked rows of the seat going away. Before the
+  // daemon read host: blockers, nothing would have woken such a row; now unparking it loses the wait.
+  it.each([["with no timer", {}], ["with a --wake-after that already fired", { wakeAfterSeconds: 1800 }]] as const)(
+    "rerouteParked keeps a wait on host:far/<id> %s, and the pass resumes the row for its new owner when far closes", async (_name, wake) => {
+      const upstream = await remoteItem();
+      const id = await waiter();
+      parkDirect(id, `host:far/${upstream}`, wake);
+      const timer = home.repo.getParkWakeStatus(id);
+      if (timer) home.repo.recordWatchdogWakeAttempt(timer.ref, "noted_on_parked_row");
+      const moved = home.repo.rerouteParked(id, "model@rig", "reap:worker@rig", { expectDestination: "worker@rig" });
+      expect(moved.park).toBe("blocker");
+      expect(home.repo.getById(id)).toMatchObject({ destinationSession: "model@rig", state: "blocked", blockedOn: `host:far/${upstream}` });
+      await pass();
+      expect(home.repo.getById(id)).toMatchObject({ state: "blocked", blockedOn: `host:far/${upstream}` });
+      clock += 2 * INTERVAL * 1000;
+      closeRemote(upstream);
+      await pass();
+      expect(home.repo.getById(id)).toMatchObject({ destinationSession: "model@rig", state: "pending", blockedOn: null });
+      expect(wakeIntents(id)).toBe(1);
+    });
+
   it("pass: remote canceled also releases", async () => {
     const upstream = await remoteItem();
     const id = await waiter();

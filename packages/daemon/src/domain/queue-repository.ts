@@ -11310,7 +11310,8 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
    * - `rearmed`: its `--wake-after` timer aimed at the old owner; the move ends that timer, so a new one with the same
    *   interval and message is armed for the new owner, and the row stays blocked on the same gate (a live row too).
    * - `blocker`: it waits on a live row, with no timer of its own; that row wakes whoever holds it when it ends, so it
-   *   moves as it is.
+   *   moves as it is. So does a wait on another host's item (`host:<host>/<id>`, 0.8.6): the stuck sweep's tick reads
+   *   that item and resumes the row for whoever holds it then, but only while the row is still blocked on it.
    * - `person`: it waits on a person, whose answer resumes it; it moves as it is.
    * - `unparked`: nothing would wake it (a gate that isn't a live row, with no timer of its own, or a watchdog attached
    *   for the old owner): it goes back to pending with a note naming the blocker it had, and the move wakes the new
@@ -11346,7 +11347,7 @@ In reply to: ${ask.qitemId}, still open (its humanAnswers field holds each answe
       // A row parked with both a blocker and a timer (`--on <row> --wake-after <d>`) keeps both: the timer is rearmed.
       const park = ownTimer && isQueueWait(ownTimer.specYaml) ? "queue-wait" as const
         : ownTimer?.policy === "periodic-reminder" ? "rearmed" as const
-        : blockerRow && isBlockerLive(blockerRow.state) ? "blocker" as const
+        : (blockerRow && isBlockerLive(blockerRow.state)) || parseHostBlockerRef(blocker) !== null ? "blocker" as const
         : blocker && this.isPersonAddress(blocker) ? "person" as const
         : "unparked" as const;
       const move = { expectDestination: opts.expectDestination };

@@ -356,10 +356,11 @@ export function networkCommand(depsOverride?: NetworkDeps): Command {
           process.exitCode = 1;
           return;
         }
-        const daemon = await client();
-        if (!daemon) return;
-        const res = await daemon.post<Record<string, unknown>>("/api/network/bindings", { session: seat, binding: opts.binding },
-          { headers: operatorAuthHeaders(), timeoutMs: ACCOUNT_WRITE_TIMEOUT_MS });
+        const w = await writer();
+        if (!w) return;
+        const { daemon, url } = w;
+        const res = await withOperatorBearerRetry(url, undefined, (headers) => daemon.post<Record<string, unknown>>("/api/network/bindings",
+          { session: seat, binding: opts.binding }, { headers, timeoutMs: ACCOUNT_WRITE_TIMEOUT_MS }), { fallback: "terminal" });
         finish(res.status, res.data, opts.json, (raw) => {
           type Carry = { from: string | null; moved?: Array<{ from: string; to: string; wake?: string }>; listed?: boolean; problem?: string | null };
           const b = raw as unknown as Binding & { carried?: Carry };
